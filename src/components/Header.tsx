@@ -11,6 +11,7 @@ interface HeaderProps {
   onImportFile: (file: File) => void;
   onGenerate: () => void;
   onLoadSample: () => void;
+  onLoadStackSample: () => void;
   onUndo: () => void;
   onRedo: () => void;
   onSave: () => void;
@@ -26,7 +27,7 @@ export function Header(props: HeaderProps) {
         <span className="brand-mark">字</span>
         <div className="brand-text">
           <strong>字幕工作台</strong>
-          <span className="brand-sub">Subtitle Workbench · 单轨 · 整数毫秒</span>
+          <span className="brand-sub">Subtitle Workbench · 多轨叠字 · 整数毫秒</span>
         </div>
       </div>
 
@@ -59,6 +60,9 @@ export function Header(props: HeaderProps) {
         </button>
         <button type="button" className="btn btn-ghost" data-testid="btn-sample" onClick={props.onLoadSample} disabled={props.busy}>
           🧪 规范示例
+        </button>
+        <button type="button" className="btn btn-ghost" data-testid="btn-stack-sample" onClick={props.onLoadStackSample} disabled={props.busy}>
+          🧱 叠字示例
         </button>
         <span className="header-divider" />
         <button type="button" className="btn btn-icon" data-testid="btn-undo" onClick={props.onUndo} disabled={!props.canUndo} title="撤销 Ctrl+Z">

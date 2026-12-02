@@ -1,8 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { buildExportPackage, PACKAGE_FORMAT, PACKAGE_SCHEMA_VERSION } from '../src/core/exportPackage';
+import {
+  buildExportPackage,
+  verifyPackageSegments,
+  PACKAGE_FORMAT,
+  PACKAGE_SCHEMA_VERSION,
+} from '../src/core/exportPackage';
 import { layoutCue } from '../src/core/layout';
-import { createSampleDoc } from '../src/core/sample';
+import { createSampleDoc, createStackSampleDoc } from '../src/core/sample';
 import type { CueLayout, ProjectDoc } from '../src/core/types';
+import { defaultPlacement } from '../src/core/types';
 
 function layoutsFor(doc: ProjectDoc, fontReady = true): Record<string, CueLayout> {
   const measurer = { measure: (t: string) => t.length * 12 }; // 确定性宽度
@@ -19,6 +25,7 @@ describe('JSON 字幕包', () => {
     const pkg = buildExportPackage({ doc, layouts: layoutsFor(doc), fontReady: true, exportedAt: '2026-12-02T00:00:00.000Z' });
     expect(pkg.format).toBe(PACKAGE_FORMAT);
     expect(pkg.schemaVersion).toBe(PACKAGE_SCHEMA_VERSION);
+    expect(pkg.schemaVersion).toBe(2);
     expect(pkg.revision).toBe(1);
     expect(pkg.revisionId).toBe('rev-1');
     expect(pkg.media?.durationMs).toBe(5000);
@@ -27,12 +34,19 @@ describe('JSON 字幕包', () => {
     expect(pkg.display.fontSize).toBe(46);
     expect(pkg.display.maxLines).toBe(2);
     expect(pkg.display.box.marginXRatio).toBe(doc.settings.box.marginXRatio);
+    expect(pkg.display.stack.slotTops).toEqual([700, 820, 940]);
+    expect(pkg.display.stack.minGapYPx).toBe(12);
     expect(pkg.timingRule.visibleCondition).toContain('floor(currentTime*1000)');
+    expect(pkg.timingRule.trackCount).toBe(1);
+    expect(pkg.timingRule.crossTrackOverlapAllowed).toBe(true);
+    expect(pkg.tracks.map((t) => t.id)).toEqual(['track-dialogue']);
     expect(pkg.cues.map((c) => [c.id, c.startMs, c.endMs])).toEqual([
       ['cue-A', 0, 1000],
       ['cue-B', 2000, 3000],
     ]);
     expect(pkg.cues[0].text).toBe('A 句：从零毫秒开始');
+    expect(pkg.cues[0].trackId).toBe('track-dialogue');
+    expect(pkg.cues[0].placement.preferredSlot).toBe(2);
     expect(pkg.validation.publishable).toBe(true);
     expect(pkg.validation.overflowCueIds).toEqual([]);
     // 断行预览已绑定进包
@@ -84,7 +98,15 @@ describe('JSON 字幕包', () => {
       ...doc,
       cues: [
         ...doc.cues,
-        { id: 'cue-C', startMs: 500, endMs: 1500, text: '重叠句', source: { kind: 'original' } },
+        {
+          id: 'cue-C',
+          trackId: 'track-dialogue',
+          startMs: 500,
+          endMs: 1500,
+          text: '重叠句',
+          source: { kind: 'original' },
+          placement: defaultPlacement(3),
+        },
       ],
     };
     const pkg = buildExportPackage({ doc: bad, layouts: layoutsFor(bad), fontReady: true });
@@ -102,5 +124,59 @@ describe('JSON 字幕包', () => {
     // 字体未就绪时测量说明如实标注
     expect(reparsed.measurement.fontReady).toBe(false);
     expect(reparsed.measurement.note).toContain('重新测量');
+  });
+});
+
+describe('字幕包多轨叠字分段（预览与导出保留时间分段和实际槽位）', () => {
+  it('叠字示例包：分段完整、槽位与位置依据正确、重读逐片段检查通过', () => {
+    const doc = createStackSampleDoc();
+    const pkg = buildExportPackage({ doc, layouts: layoutsFor(doc), fontReady: true });
+    expect(pkg.stackLayout.strategy).toBe('retain');
+    expect(pkg.stackLayout.ok).toBe(true);
+    expect(pkg.stackLayout.jumpCount).toBe(0);
+    expect(pkg.stackLayout.totalCost).toBe(0);
+    // 三个非空分段 + 边界正确
+    const nonEmpty = pkg.stackLayout.segments.filter((s) => s.activeCueIds.length > 0);
+    expect(nonEmpty.map((s) => [s.startMs, s.endMs])).toEqual([
+      [1000, 5000],
+      [5000, 6000],
+      [6000, 11000],
+    ]);
+    // 对白全程槽 2；音效在中段槽 0
+    const seg1 = pkg.stackLayout.segments.find((s) => s.startMs === 1000)!;
+    expect(seg1.assignments).toHaveLength(1);
+    expect(seg1.assignments[0]).toMatchObject({ cueId: 'cue-dialogue', slot: 2, reason: 'placed' });
+    const seg2 = pkg.stackLayout.segments.find((s) => s.startMs === 5000)!;
+    const d2 = seg2.assignments.find((a) => a.cueId === 'cue-dialogue')!;
+    const s2 = seg2.assignments.find((a) => a.cueId === 'cue-sfx')!;
+    expect(d2).toMatchObject({ slot: 2, reason: 'kept' });
+    expect(s2).toMatchObject({ slot: 0, reason: 'placed' });
+    // 槽顶边 = 固定像素顶边
+    expect(d2.rect.y).toBe(940);
+    expect(s2.rect.y).toBe(700);
+    // 重读逐片段检查（而非只截取一个无冲突画面）
+    expect(verifyPackageSegments(pkg)).toEqual([]);
+    // JSON 往返后仍可逐片段检查
+    const reparsed = JSON.parse(JSON.stringify(pkg)) as typeof pkg;
+    expect(verifyPackageSegments(reparsed)).toEqual([]);
+  });
+
+  it('只剩一个槽且两框同在 → 不可行、publishable=false、包内保留冲突说明', () => {
+    const doc = createStackSampleDoc();
+    const oneSlot: ProjectDoc = {
+      ...doc,
+      settings: { ...doc.settings, stack: { ...doc.settings.stack, slotTops: [700] } },
+    };
+    const pkg = buildExportPackage({ doc: oneSlot, layouts: layoutsFor(oneSlot), fontReady: true });
+    expect(pkg.stackLayout.ok).toBe(false);
+    expect(pkg.validation.publishable).toBe(false);
+    expect(pkg.validation.layoutFailures.length).toBeGreaterThan(0);
+    const failure = pkg.validation.layoutFailures[0];
+    // 具体活动集合与冲突都在包里
+    expect(failure.active.map((a) => a.cueId).sort()).toEqual(['cue-dialogue', 'cue-sfx']);
+    expect(failure.reasons.length).toBeGreaterThan(0);
+    const seg = pkg.stackLayout.segments[failure.segmentIndex];
+    expect(seg.ok).toBe(false);
+    expect(seg.assignments).toHaveLength(0); // 不省略字幕，也不产出碰撞/出画幅的框
   });
 });

@@ -15,12 +15,15 @@ export function isCueVisibleAt(cue: Pick<Cue, 'startMs' | 'endMs'>, tMs: Ms): bo
   return cue.startMs <= tMs && tMs < cue.endMs;
 }
 
-/** 返回当前时刻应显示的字幕（单轨无重叠时至多一条）。 */
+/** 当前时刻全部可见字幕（多轨：跨轨可同时活动），按 (startMs, endMs, id) 稳定排序。 */
+export function visibleCuesAt(cues: readonly Cue[], tMs: Ms): Cue[] {
+  return sortCuesByStart(cues.filter((c) => isCueVisibleAt(c, tMs)));
+}
+
+/** 返回当前时刻应显示的第一条字幕（按稳定排序；多轨场景请用 visibleCuesAt）。 */
 export function visibleCueAt(cues: readonly Cue[], tMs: Ms): Cue | null {
-  for (const cue of cues) {
-    if (isCueVisibleAt(cue, tMs)) return cue;
-  }
-  return null;
+  const all = visibleCuesAt(cues, tMs);
+  return all.length > 0 ? all[0] : null;
 }
 
 export function sortCuesByStart(cues: readonly Cue[]): Cue[] {
@@ -33,9 +36,11 @@ export interface TimeIssue {
     | 'negative-start'
     | 'end-not-greater'
     | 'beyond-media'
-    | 'overlap';
+    | 'overlap'
+    | 'unknown-track';
   message: string;
   cueId?: string;
+  trackId?: string;
 }
 
 /** 校验单条字幕的时间区间（与除 excludeId 外的其他句比较）。 */
@@ -93,6 +98,34 @@ export function validateTrack(cues: readonly Cue[], mediaDurationMs: Ms): TimeIs
       issues.push({ code: 'overlap', message: `存在重复字幕 id：${cue.id}`, cueId: cue.id });
     }
     ids.add(cue.id);
+  }
+  return issues;
+}
+
+/**
+ * 多轨完整性校验：逐轨做轨内不重叠校验（跨轨允许时间交叠），
+ * 并检查每条字幕引用的轨存在。
+ */
+export function validateAllTracks(
+  tracks: readonly { id: string; name: string }[],
+  cues: readonly Cue[],
+  mediaDurationMs: Ms,
+): TimeIssue[] {
+  const issues: TimeIssue[] = [];
+  const trackIds = new Set(tracks.map((t) => t.id));
+  for (const cue of cues) {
+    if (!trackIds.has(cue.trackId)) {
+      issues.push({
+        code: 'unknown-track',
+        message: `字幕「${cue.text.slice(0, 12) || cue.id}」引用了不存在的轨 ${cue.trackId}`,
+        cueId: cue.id,
+        trackId: cue.trackId,
+      });
+    }
+  }
+  for (const track of tracks) {
+    const own = cues.filter((c) => c.trackId === track.id);
+    issues.push(...validateTrack(own, mediaDurationMs));
   }
   return issues;
 }

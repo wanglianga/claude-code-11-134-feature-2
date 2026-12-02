@@ -3,14 +3,26 @@ import {
   floorCurrentTimeMs,
   isCueVisibleAt,
   visibleCueAt,
+  visibleCuesAt,
   validateTrack,
+  validateAllTracks,
   pointerXToMs,
   formatMs,
 } from '../src/core/time';
 import type { Cue } from '../src/core/types';
+import { defaultPlacement } from '../src/core/types';
 
-const A: Cue = { id: 'A', startMs: 0, endMs: 1000, text: 'A', source: { kind: 'original' } };
-const B: Cue = { id: 'B', startMs: 2000, endMs: 3000, text: 'B', source: { kind: 'original' } };
+const TRACKS = [
+  { id: 'track-dialogue', name: '对白', color: '#4f8cff' },
+  { id: 'track-sfx', name: '音效', color: '#ffb020' },
+];
+
+function mkCue(id: string, startMs: number, endMs: number, text = id, trackId = 'track-dialogue'): Cue {
+  return { id, trackId, startMs, endMs, text, source: { kind: 'original' }, placement: defaultPlacement(3) };
+}
+
+const A: Cue = mkCue('A', 0, 1000, 'A');
+const B: Cue = mkCue('B', 2000, 3000, 'B');
 
 describe('媒体时间换算（题目权威规则）', () => {
   it('floor(currentTime*1000)：小数向下取整', () => {
@@ -47,36 +59,55 @@ describe('媒体时间换算（题目权威规则）', () => {
     expect(visibleCueAt(cues, 3000)).toBeNull();
     expect(visibleCueAt(cues, 4999)).toBeNull();
   });
+
+  it('多轨：跨轨同时活动的句全部可见', () => {
+    const cues = [mkCue('D', 1000, 11000, '对白'), mkCue('S', 5000, 6000, '音效', 'track-sfx')];
+    expect(visibleCuesAt(cues, 5500).map((c) => c.id)).toEqual(['D', 'S']);
+    expect(visibleCuesAt(cues, 4999).map((c) => c.id)).toEqual(['D']);
+    expect(visibleCuesAt(cues, 6000).map((c) => c.id)).toEqual(['D']);
+    expect(visibleCuesAt(cues, 500).map((c) => c.id)).toEqual([]);
+  });
 });
 
 describe('轨道校验', () => {
   it('允许相邻端点，禁止重叠', () => {
-    const adj: Cue[] = [
-      { id: '1', startMs: 0, endMs: 1000, text: 'x', source: { kind: 'original' } },
-      { id: '2', startMs: 1000, endMs: 2000, text: 'y', source: { kind: 'original' } },
-    ];
+    const adj: Cue[] = [mkCue('1', 0, 1000, 'x'), mkCue('2', 1000, 2000, 'y')];
     expect(validateTrack(adj, 5000)).toHaveLength(0);
 
-    const overlap: Cue[] = [
-      { id: '1', startMs: 0, endMs: 1500, text: 'x', source: { kind: 'original' } },
-      { id: '2', startMs: 1000, endMs: 2000, text: 'y', source: { kind: 'original' } },
-    ];
+    const overlap: Cue[] = [mkCue('1', 0, 1500, 'x'), mkCue('2', 1000, 2000, 'y')];
     const issues = validateTrack(overlap, 5000);
     expect(issues.some((i) => i.code === 'overlap')).toBe(true);
   });
 
   it('拒绝负入点、end<=start、超出媒体末端、非整数', () => {
     const bad: Cue[] = [
-      { id: 'n1', startMs: -1, endMs: 1000, text: '', source: { kind: 'original' } },
-      { id: 'n2', startMs: 2000, endMs: 2000, text: '', source: { kind: 'original' } },
-      { id: 'n3', startMs: 4000, endMs: 6000, text: '', source: { kind: 'original' } },
-      { id: 'n4', startMs: 1.5, endMs: 2000, text: '', source: { kind: 'original' } },
+      mkCue('n1', -1, 1000, ''),
+      mkCue('n2', 2000, 2000, ''),
+      mkCue('n3', 4000, 6000, ''),
+      { ...mkCue('n4', 1, 2000, ''), startMs: 1.5 },
     ];
     const codes = validateTrack(bad, 5000).map((i) => i.code);
     expect(codes).toContain('negative-start');
     expect(codes).toContain('end-not-greater');
     expect(codes).toContain('beyond-media');
     expect(codes).toContain('not-integer');
+  });
+});
+
+describe('多轨校验（轨内不重叠，跨轨可交叠）', () => {
+  it('跨轨同时间区间合法，同轨重叠非法', () => {
+    const crossTrack: Cue[] = [mkCue('D', 0, 2000, '对白'), mkCue('S', 1000, 3000, '音效', 'track-sfx')];
+    expect(validateAllTracks(TRACKS, crossTrack, 5000)).toHaveLength(0);
+
+    const sameTrack: Cue[] = [mkCue('D1', 0, 2000, '一'), mkCue('D2', 1000, 3000, '二')];
+    const issues = validateAllTracks(TRACKS, sameTrack, 5000);
+    expect(issues.some((i) => i.code === 'overlap')).toBe(true);
+  });
+
+  it('引用不存在的轨被报告', () => {
+    const cues: Cue[] = [mkCue('X', 0, 1000, 'x', 'track-ghost')];
+    const issues = validateAllTracks(TRACKS, cues, 5000);
+    expect(issues.some((i) => i.code === 'unknown-track')).toBe(true);
   });
 });
 

@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ProjectDoc } from '../core/types';
 import { DEFAULT_SETTINGS, FRAME_SIZES } from '../core/types';
-import { visibleCueAt } from '../core/time';
 import type { PlayerController } from '../hooks/usePlayer';
 import type { CueLayout } from '../core/types';
-import { SubtitleCanvas } from './SubtitleCanvas';
+import type { StackLayoutCompute } from '../core/stackDoc';
+import { SubtitleCanvas, type ActiveBox } from './SubtitleCanvas';
 
 interface PlayerStageProps {
   player: PlayerController;
   doc: ProjectDoc | null;
   layouts: Record<string, CueLayout>;
+  stack: StackLayoutCompute | null;
   mediaUrl: string | null;
+  showGuides: boolean;
 }
 
 interface Rect {
@@ -30,7 +32,7 @@ export function containRect(stageW: number, stageH: number, videoW: number, vide
   return { x: (stageW - width) / 2, y: (stageH - height) / 2, width, height };
 }
 
-export function PlayerStage({ player, doc, layouts, mediaUrl }: PlayerStageProps) {
+export function PlayerStage({ player, doc, layouts, stack, mediaUrl, showGuides }: PlayerStageProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
   const [videoSize, setVideoSize] = useState({ width: 0, height: 0 });
@@ -72,8 +74,21 @@ export function PlayerStage({ player, doc, layouts, mediaUrl }: PlayerStageProps
     [stageSize, videoSize],
   );
 
-  const visible = doc ? visibleCueAt(doc.cues, player.timeMs) : null;
-  const layout = visible ? layouts[visible.id] : undefined;
+  // 当前时刻所在片段（片段内部活动集合与位置恒定）
+  const currentSegment = useMemo(() => {
+    if (!stack) return null;
+    const t = player.timeMs;
+    return stack.result.segments.find((s) => s.startMs <= t && t < s.endMs) ?? null;
+  }, [stack, player.timeMs]);
+
+  const boxes: ActiveBox[] = useMemo(() => {
+    if (!currentSegment || !currentSegment.ok) return [];
+    return currentSegment.assignments.map((a) => ({
+      cueId: a.cueId,
+      layout: layouts[a.cueId],
+      assignment: a,
+    }));
+  }, [currentSegment, layouts]);
 
   return (
     <div className="stage-shell">
@@ -91,11 +106,17 @@ export function PlayerStage({ player, doc, layouts, mediaUrl }: PlayerStageProps
           preload="metadata"
           data-testid="video-element"
         />
-        <SubtitleCanvas frame={frame} settings={settings} layout={layout} visible={visible} cssRect={cssRect} />
+        <SubtitleCanvas frame={frame} settings={settings} boxes={boxes} showGuides={showGuides} cssRect={cssRect} />
 
         {player.seeking && (
           <div className="seeking-badge" data-testid="seeking-badge" role="status">
             <span className="spinner" /> 定位中…
+          </div>
+        )}
+
+        {currentSegment && !currentSegment.ok && (
+          <div className="layout-failure-badge" data-testid="layout-failure-badge" role="alert">
+            ⚠ 当前片段叠字布局不可行（{currentSegment.activeCueIds.length} 句同时在屏）——详见「叠字布局」面板，未绘制任何字幕框
           </div>
         )}
 

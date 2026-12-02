@@ -1,13 +1,16 @@
-import type { AspectRatioId, DisplaySettings } from '../core/types';
-import { FONT_OPTIONS } from '../core/types';
+import type { AspectRatioId, DisplaySettings, StackSettings } from '../core/types';
+import { FONT_OPTIONS, FRAME_SIZES } from '../core/types';
 
 interface SettingsPanelProps {
   settings: DisplaySettings;
   onChange: (patch: Partial<DisplaySettings>, coalesceKey?: string) => void;
   onBoxChange: (patch: Partial<DisplaySettings['box']>, coalesceKey?: string) => void;
+  onStackChange: (patch: Partial<StackSettings>) => void;
   /** 滑块连续拖动结束：结束合并，使整次拖动只占一条撤销记录 */
   onCoalesceEnd: () => void;
   fontReady: boolean;
+  showGuides: boolean;
+  onToggleGuides: (show: boolean) => void;
 }
 
 const ASPECTS: AspectRatioId[] = ['16:9', '9:16', '1:1', '4:3', '21:9'];
@@ -48,9 +51,36 @@ function RangeRow(props: {
   );
 }
 
-/** 画幅 / 字幕框 / 字体 / 字号 / 最大行数：全部由用户给定，随工程与导出包保存。 */
-export function SettingsPanel({ settings, onChange, onBoxChange, onCoalesceEnd, fontReady }: SettingsPanelProps) {
+/** 画幅 / 字幕框 / 字体 / 叠字槽位：全部由用户给定，随工程与导出包保存。 */
+export function SettingsPanel({
+  settings,
+  onChange,
+  onBoxChange,
+  onStackChange,
+  onCoalesceEnd,
+  fontReady,
+  showGuides,
+  onToggleGuides,
+}: SettingsPanelProps) {
   const box = settings.box;
+  const stack = settings.stack;
+  const frame = FRAME_SIZES[settings.aspect] ?? FRAME_SIZES['16:9'];
+
+  const setSlotTop = (index: number, top: number) => {
+    if (!Number.isFinite(top)) return;
+    const next = stack.slotTops.map((t, i) => (i === index ? Math.round(top) : t));
+    onStackChange({ slotTops: next });
+  };
+  const removeSlot = (index: number) => {
+    if (stack.slotTops.length <= 1) return;
+    onStackChange({ slotTops: stack.slotTops.filter((_, i) => i !== index) });
+  };
+  const addSlot = () => {
+    const last = stack.slotTops[stack.slotTops.length - 1] ?? 0;
+    const candidate = Math.min(frame.height - 1, last + 120);
+    onStackChange({ slotTops: [...stack.slotTops, candidate].sort((a, b) => a - b) });
+  };
+
   return (
     <div className="panel settings-panel" data-testid="settings-panel">
       <h3>画幅与字幕样式</h3>
@@ -116,19 +146,6 @@ export function SettingsPanel({ settings, onChange, onBoxChange, onCoalesceEnd, 
 
       <div className="settings-divider">字幕框</div>
 
-      <label className="select-row">
-        <span className="field-label">垂直对齐</span>
-        <select
-          data-testid="select-box-align"
-          value={box.align}
-          onChange={(e) => onBoxChange({ align: e.target.value as DisplaySettings['box']['align'] })}
-        >
-          <option value="bottom">底部</option>
-          <option value="top">顶部</option>
-          <option value="middle">居中</option>
-        </select>
-      </label>
-
       <RangeRow
         label="左右边距（占画幅宽）"
         value={Math.round(box.marginXRatio * 100)}
@@ -139,30 +156,6 @@ export function SettingsPanel({ settings, onChange, onBoxChange, onCoalesceEnd, 
         onChange={(v) => onBoxChange({ marginXRatio: v / 100 }, 'box:marginX')}
         onCommitEnd={onCoalesceEnd}
       />
-      {box.align === 'bottom' && (
-        <RangeRow
-          label="底部边距（占画幅高）"
-          value={Math.round(box.bottomRatio * 100)}
-          min={0}
-          max={30}
-          unit="%"
-          testId="range-bottom"
-          onChange={(v) => onBoxChange({ bottomRatio: v / 100 }, 'box:bottom')}
-          onCommitEnd={onCoalesceEnd}
-        />
-      )}
-      {box.align === 'top' && (
-        <RangeRow
-          label="顶部边距（占画幅高）"
-          value={Math.round(box.topRatio * 100)}
-          min={0}
-          max={30}
-          unit="%"
-          testId="range-top"
-          onChange={(v) => onBoxChange({ topRatio: v / 100 }, 'box:top')}
-          onCommitEnd={onCoalesceEnd}
-        />
-      )}
       <RangeRow
         label="框内左右内边距"
         value={box.paddingX}
@@ -204,9 +197,62 @@ export function SettingsPanel({ settings, onChange, onBoxChange, onCoalesceEnd, 
         </label>
       </div>
 
+      <div className="settings-divider">多轨叠字布局（保留法）</div>
+
+      <div className="slot-editor" data-testid="slot-editor">
+        <span className="field-label">纵向槽（槽号 = 下标，顶边为固定逻辑像素，画幅高 {frame.height}px）</span>
+        {stack.slotTops.map((top, i) => (
+          <div className="slot-row" key={i} data-testid="slot-row">
+            <span className="slot-index">槽 {i}</span>
+            <input
+              type="number"
+              className="slot-top-input"
+              data-testid={`slot-top-${i}`}
+              value={top}
+              min={0}
+              max={frame.height - 1}
+              step={1}
+              onChange={(e) => setSlotTop(i, Number(e.target.value))}
+            />
+            <span className="slot-unit">px 顶边</span>
+            <button
+              type="button"
+              className="icon-btn icon-btn-xs icon-btn-danger"
+              data-testid={`slot-remove-${i}`}
+              disabled={stack.slotTops.length <= 1}
+              title={stack.slotTops.length <= 1 ? '至少保留一个槽' : '删除该槽'}
+              onClick={() => removeSlot(i)}
+            >
+              ✕
+            </button>
+          </div>
+        ))}
+        <div className="slot-actions">
+          <button type="button" className="btn btn-ghost btn-sm" data-testid="btn-add-slot" onClick={addSlot}>
+            ＋ 添加槽
+          </button>
+          <label className="check-field">
+            <input type="checkbox" data-testid="check-show-guides" checked={showGuides} onChange={(e) => onToggleGuides(e.target.checked)} />
+            画面显示槽位参考线
+          </label>
+        </div>
+      </div>
+
+      <RangeRow
+        label="框间最小垂直间距"
+        value={stack.minGapYPx}
+        min={0}
+        max={120}
+        unit="px"
+        testId="range-min-gap-y"
+        onChange={(v) => onStackChange({ minGapYPx: v })}
+        onCommitEnd={onCoalesceEnd}
+      />
+
       <p className="settings-note">
         断行由 Canvas 在字体就绪后实测：固定从左到右尽量装满，不拆字素；ASCII 词仅在自身宽过整行时逐字素拆。
-        超过最大行数会红色提示并阻止导出发布。
+        叠字布局采用「保留法」：跨片段保留仍合法的位置、只补排新增句，失败再放开全体求可行解；
+        找不到完整位置时报告具体活动集合与冲突并阻止发布，不省略字幕、不把框挤出画幅。
       </p>
     </div>
   );

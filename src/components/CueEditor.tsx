@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { Cue } from '../core/types';
+import type { Cue, CuePlacement, Track } from '../core/types';
 import { segmentGraphemes } from '../core/grapheme';
 
 interface MsInputProps {
@@ -63,6 +63,8 @@ function MsInput({ value, label, testId, onCommit }: MsInputProps) {
 
 interface CueEditorProps {
   cue: Cue | null;
+  tracks: Track[];
+  slotTops: number[];
   timeMs: number;
   hasAdjacentNext: boolean;
   onTextChange: (cueId: string, text: string) => void;
@@ -71,10 +73,14 @@ interface CueEditorProps {
   onSetEdgeFromTime: (cueId: string, edge: 'start' | 'end') => void;
   onSplit: (cueId: string) => void;
   onMergeNext: (cueId: string) => void;
+  onPlacementChange: (cueId: string, patch: Partial<CuePlacement>) => void;
+  onMoveTrack: (cueId: string, trackId: string) => string | null;
 }
 
 export function CueEditor({
   cue,
+  tracks,
+  slotTops,
   timeMs,
   hasAdjacentNext,
   onTextChange,
@@ -83,17 +89,30 @@ export function CueEditor({
   onSetEdgeFromTime,
   onSplit,
   onMergeNext,
+  onPlacementChange,
+  onMoveTrack,
 }: CueEditorProps) {
+  const [trackError, setTrackError] = useState<string | null>(null);
+
   if (!cue) {
     return (
       <div className="panel cue-editor-empty" data-testid="cue-editor-empty">
         <h3>字幕编辑</h3>
-        <p className="muted">在句表或时间轴中选择一条字幕，即可编辑原文与整数毫秒入出点。</p>
+        <p className="muted">在句表或时间轴中选择一条字幕，即可编辑原文、整数毫秒入出点与叠字放置参数。</p>
       </div>
     );
   }
 
   const graphemeCount = segmentGraphemes(cue.text).length;
+  const p = cue.placement;
+  const locked = p.lockedSlot != null;
+
+  const toggleAllowed = (slot: number) => {
+    const has = p.allowedSlots.includes(slot);
+    let next = has ? p.allowedSlots.filter((s) => s !== slot) : [...p.allowedSlots, slot].sort((a, b) => a - b);
+    if (next.length === 0) next = [slot]; // 允许集合不能为空
+    onPlacementChange(cue.id, { allowedSlots: next });
+  };
 
   return (
     <div className="panel cue-editor" data-testid="cue-editor" data-cue-id={cue.id}>
@@ -140,6 +159,124 @@ export function CueEditor({
         </button>
       </div>
 
+      <div className="settings-divider">叠字放置</div>
+
+      <label className="select-row">
+        <span className="field-label">所属轨（轨内不重叠，跨轨可交叠）</span>
+        <select
+          data-testid="select-cue-track"
+          value={cue.trackId}
+          onChange={(e) => {
+            const err = onMoveTrack(cue.id, e.target.value);
+            setTrackError(err);
+          }}
+        >
+          {tracks.map((t) => (
+            <option key={t.id} value={t.id}>
+              {t.name}
+            </option>
+          ))}
+        </select>
+        {trackError && (
+          <span className="field-error" data-testid="move-track-error">
+            {trackError}
+          </span>
+        )}
+      </label>
+
+      <div className="placement-row">
+        <label className="select-row">
+          <span className="field-label">横向固定位置</span>
+          <select
+            data-testid="select-x-anchor"
+            value={p.xAnchor}
+            onChange={(e) => onPlacementChange(cue.id, { xAnchor: e.target.value as CuePlacement['xAnchor'] })}
+          >
+            <option value="left">左对齐</option>
+            <option value="center">居中</option>
+            <option value="right">右对齐</option>
+          </select>
+        </label>
+        <MsInput
+          label="横向偏移 (px)"
+          testId="input-x-offset"
+          value={p.xOffsetPx}
+          onCommit={(v) => {
+            onPlacementChange(cue.id, { xOffsetPx: v });
+            return null;
+          }}
+        />
+      </div>
+
+      <div className="placement-row">
+        <label className="select-row">
+          <span className="field-label">偏好纵向槽</span>
+          <select
+            data-testid="select-preferred-slot"
+            value={p.preferredSlot}
+            onChange={(e) => onPlacementChange(cue.id, { preferredSlot: Number(e.target.value) })}
+          >
+            {slotTops.map((top, i) => (
+              <option key={i} value={i}>
+                槽 {i}（顶边 {top}px）
+              </option>
+            ))}
+            {p.preferredSlot >= slotTops.length && (
+              <option value={p.preferredSlot}>槽 {p.preferredSlot}（当前槽数外，恢复后生效）</option>
+            )}
+          </select>
+        </label>
+      </div>
+
+      <div className="slot-check-row" data-testid="allowed-slots">
+        <span className="field-label">允许的纵向槽集合</span>
+        <div className="slot-checks">
+          {slotTops.map((top, i) => (
+            <label key={i} className={`slot-check ${p.allowedSlots.includes(i) ? 'on' : ''}`}>
+              <input
+                type="checkbox"
+                data-testid={`allowed-slot-${i}`}
+                checked={p.allowedSlots.includes(i)}
+                onChange={() => toggleAllowed(i)}
+              />
+              槽 {i} <em>({top}px)</em>
+            </label>
+          ))}
+        </div>
+      </div>
+
+      <div className="lock-row">
+        <label className="check-field">
+          <input
+            type="checkbox"
+            data-testid="check-lock-slot"
+            checked={locked}
+            onChange={(e) => {
+              if (e.target.checked) {
+                const slot = p.allowedSlots.includes(p.preferredSlot) ? p.preferredSlot : p.allowedSlots[0];
+                onPlacementChange(cue.id, { lockedSlot: slot });
+              } else {
+                onPlacementChange(cue.id, { lockedSlot: null });
+              }
+            }}
+          />
+          锁定位置（锁仅缩小允许槽为单槽，仍与全部活动字幕合验）
+        </label>
+        {locked && (
+          <select
+            data-testid="select-locked-slot"
+            value={p.lockedSlot ?? 0}
+            onChange={(e) => onPlacementChange(cue.id, { lockedSlot: Number(e.target.value) })}
+          >
+            {p.allowedSlots.map((s) => (
+              <option key={s} value={s}>
+                槽 {s}{slotTops[s] !== undefined ? `（顶边 ${slotTops[s]}px）` : '（当前槽数外）'}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+
       <div className="edit-actions">
         <button type="button" className="btn btn-secondary" data-testid="btn-split-editor" onClick={() => onSplit(cue.id)}>
           ✂ 拆分（指定内部时刻 + 字素边界）
@@ -150,7 +287,7 @@ export function CueEditor({
           data-testid="btn-merge-editor"
           onClick={() => onMergeNext(cue.id)}
           disabled={!hasAdjacentNext}
-          title={hasAdjacentNext ? '与时间相邻的下一句合并' : '仅当存在端点相等且连续的下一句时可合并'}
+          title={hasAdjacentNext ? '与同轨时间相邻的下一句合并' : '仅当同轨存在端点相等且连续的下一句时可合并'}
         >
           ⇲ 与相邻下一句合并
         </button>

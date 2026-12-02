@@ -1,14 +1,30 @@
 import { describe, expect, it } from 'vitest';
-import { splitCue, mergeCues, editCueTimes, deleteCue, findMergePair, createCueAt } from '../src/core/cues';
-import type { Cue } from '../src/core/types';
+import {
+  splitCue,
+  mergeCues,
+  editCueTimes,
+  deleteCue,
+  findMergePair,
+  createCueAt,
+  moveCueToTrack,
+  addTrack,
+  renameTrack,
+  deleteTrack,
+} from '../src/core/cues';
+import type { Cue, Track } from '../src/core/types';
+import { defaultPlacement } from '../src/core/types';
 
-const cues: Cue[] = [
-  { id: 'A', startMs: 0, endMs: 1000, text: '你好世界', source: { kind: 'original' } },
-  { id: 'B', startMs: 2000, endMs: 3000, text: '第二句', source: { kind: 'original' } },
-];
+const T1 = 'track-dialogue';
+const T2 = 'track-sfx';
+
+function mkCue(id: string, startMs: number, endMs: number, text: string, trackId = T1): Cue {
+  return { id, trackId, startMs, endMs, text, source: { kind: 'original' }, placement: defaultPlacement(3) };
+}
+
+const cues: Cue[] = [mkCue('A', 0, 1000, '你好世界'), mkCue('B', 2000, 3000, '第二句')];
 
 describe('拆分（严格内部时刻 + 字素边界 + 来源关系）', () => {
-  it('在 500ms 与字素边界 2 拆分：时间与文本都正确，子句带来源', () => {
+  it('在 500ms 与字素边界 2 拆分：时间与文本都正确，子句带来源并继承轨与放置参数', () => {
     const r = splitCue(cues, { cueId: 'A', splitMs: 500, graphemeIndex: 2 });
     expect(r.ok).toBe(true);
     const [left, right] = r.children!;
@@ -18,6 +34,9 @@ describe('拆分（严格内部时刻 + 字素边界 + 来源关系）', () => {
     expect(right.text).toBe('世界');
     expect(left.source).toMatchObject({ kind: 'split', parentId: 'A', rootId: 'A', splitTimeMs: 500, graphemeIndex: 2 });
     expect(right.source).toMatchObject({ kind: 'split', parentId: 'A', rootId: 'A' });
+    expect(left.trackId).toBe(T1);
+    expect(right.trackId).toBe(T1);
+    expect(left.placement).toEqual(cues[0].placement);
     // 拆分后两子句时间相邻、不重叠，且总数 +1
     expect(r.cues).toHaveLength(3);
     const sorted = [...r.cues!].sort((x, y) => x.startMs - y.startMs);
@@ -25,7 +44,7 @@ describe('拆分（严格内部时刻 + 字素边界 + 来源关系）', () => {
   });
 
   it('组合字符文本在字素边界拆分时不拆开组合簇', () => {
-    const combo: Cue[] = [{ id: 'C', startMs: 0, endMs: 1000, text: 'café', source: { kind: 'original' } }];
+    const combo: Cue[] = [mkCue('C', 0, 1000, 'café')];
     // 字素 c/a/f/é 共 4 个；在索引 3 拆分 → 左 'caf'，右 'é'(e+U+0301)
     const r = splitCue(combo, { cueId: 'C', splitMs: 300, graphemeIndex: 3 });
     expect(r.ok).toBe(true);
@@ -48,7 +67,7 @@ describe('拆分（严格内部时刻 + 字素边界 + 来源关系）', () => {
   });
 });
 
-describe('合并（只接受时间相邻，换行连接原文）', () => {
+describe('合并（只接受同轨时间相邻，换行连接原文）', () => {
   it('合并相邻的拆分句：文本以 \\n 连接两段原文，时间跨度正确', () => {
     const split = splitCue(cues, { cueId: 'A', splitMs: 500, graphemeIndex: 2 });
     const [l, r] = split.children!;
@@ -58,6 +77,7 @@ describe('合并（只接受时间相邻，换行连接原文）', () => {
     expect(merged.text).toBe('你好\n世界');
     expect([merged.startMs, merged.endMs]).toEqual([0, 1000]);
     expect(merged.source.kind).toBe('merge');
+    expect(merged.trackId).toBe(T1);
     if (merged.source.kind === 'merge') expect(merged.source.childIds).toEqual([l.id, r.id]);
     expect(mr.cues).toHaveLength(2); // 合并句 + B
   });
@@ -68,25 +88,28 @@ describe('合并（只接受时间相邻，换行连接原文）', () => {
     expect(res.error).toContain('时间相邻');
   });
 
-  it('findMergePair 优先返回与下一句的相邻对', () => {
+  it('跨轨两句即使端点相等也拒绝合并', () => {
+    const cross: Cue[] = [mkCue('D', 0, 1000, '对白'), mkCue('S', 1000, 2000, '音效', T2)];
+    const r = mergeCues(cross, 'D', 'S');
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain('同一轨');
+  });
+
+  it('findMergePair 优先返回同轨与下一句的相邻对（不受他轨句干扰）', () => {
     const three: Cue[] = [
-      { id: '1', startMs: 0, endMs: 1000, text: '一', source: { kind: 'original' } },
-      { id: '2', startMs: 1000, endMs: 2000, text: '二', source: { kind: 'original' } },
-      { id: '3', startMs: 2000, endMs: 3000, text: '三', source: { kind: 'original' } },
+      mkCue('1', 0, 1000, '一'),
+      mkCue('2', 1000, 2000, '二'),
+      mkCue('3', 2000, 3000, '三'),
+      mkCue('S', 1000, 2000, '音效', T2), // 与 2 同时间但在另一轨
     ];
     expect(findMergePair(three, '1')).toEqual({ earlier: three[0], later: three[1] });
-    // 对中间句 '2'：下一句 '3' 端点相邻 → 返回 ('2','3')
     expect(findMergePair(three, '2')).toEqual({ earlier: three[1], later: three[2] });
-    // 末句无后继，回退到与前一句的对
     expect(findMergePair(three, '3')).toEqual({ earlier: three[1], later: three[2] });
+    expect(findMergePair(three, 'S')).toBeNull();
   });
 
   it('合并非连续 id（即使时间端点看似相接）被连续性校验拒绝', () => {
-    const three: Cue[] = [
-      { id: '1', startMs: 0, endMs: 1000, text: '一', source: { kind: 'original' } },
-      { id: '2', startMs: 1000, endMs: 2000, text: '二', source: { kind: 'original' } },
-      { id: '3', startMs: 2000, endMs: 3000, text: '三', source: { kind: 'original' } },
-    ];
+    const three: Cue[] = [mkCue('1', 0, 1000, '一'), mkCue('2', 1000, 2000, '二'), mkCue('3', 2000, 3000, '三')];
     const r = mergeCues(three, '1', '3');
     expect(r.ok).toBe(false);
     expect(r.error).toContain('相邻');
@@ -94,8 +117,8 @@ describe('合并（只接受时间相邻，换行连接原文）', () => {
 
   it('合并保留含已有换行的原文（再合并用换行连接）', () => {
     const adjacent: Cue[] = [
-      { id: 'M1', startMs: 0, endMs: 1000, text: '行A1\n行A2', source: { kind: 'merge', childIds: ['x', 'y'] } },
-      { id: 'M2', startMs: 1000, endMs: 2000, text: '行B1', source: { kind: 'original' } },
+      { ...mkCue('M1', 0, 1000, '行A1\n行A2'), source: { kind: 'merge', childIds: ['x', 'y'] } },
+      mkCue('M2', 1000, 2000, '行B1'),
     ];
     const r = mergeCues(adjacent, 'M1', 'M2');
     expect(r.ok).toBe(true);
@@ -112,10 +135,16 @@ describe('入出点编辑与删除', () => {
     expect(b.text).toBe('第二句');
   });
 
-  it('编辑造成重叠 → 拒绝且不返回新轨', () => {
+  it('编辑造成同轨重叠 → 拒绝且不返回新轨', () => {
     const r = editCueTimes(cues, 'B', { startMs: 500, endMs: 2500 }, 5000); // 与 A[0,1000) 重叠
     expect(r.ok).toBe(false);
     expect(r.error).toContain('重叠');
+  });
+
+  it('跨轨同时间区间不算重叠（跨轨可交叠）', () => {
+    const multi: Cue[] = [mkCue('D', 0, 2000, '对白'), mkCue('S', 500, 800, '音效', T2)];
+    const r = editCueTimes(multi, 'S', { startMs: 1000, endMs: 1500 }, 5000); // 完全落在 D 内但不同轨
+    expect(r.ok).toBe(true);
   });
 
   it('出点超出媒体末端 → 拒绝', () => {
@@ -134,12 +163,47 @@ describe('入出点编辑与删除', () => {
     expect(deleteCue(cues, 'nope').ok).toBe(false);
   });
 
-  it('createCueAt 生成合法的 1000ms 默认句并夹紧到媒体末端', () => {
-    const c = createCueAt(4800, 5000);
+  it('createCueAt 生成合法的 1000ms 默认句并夹紧到媒体末端，携带轨与放置参数', () => {
+    const c = createCueAt(4800, 5000, T2, defaultPlacement(3));
     expect(c.startMs).toBe(4000);
     expect(c.endMs).toBe(5000);
     expect(c.endMs > c.startMs).toBe(true);
-    const c2 = createCueAt(100, 5000);
+    expect(c.trackId).toBe(T2);
+    expect(c.placement.allowedSlots).toEqual([0, 1, 2]);
+    const c2 = createCueAt(100, 5000, T1, defaultPlacement(3));
     expect([c2.startMs, c2.endMs]).toEqual([100, 1100]);
+  });
+});
+
+describe('跨轨移动与轨管理', () => {
+  it('移动到空轨成功；与目标轨已有句重叠时拒绝', () => {
+    const multi: Cue[] = [mkCue('D', 0, 2000, '对白'), mkCue('S', 5000, 6000, '音效', T2)];
+    const ok = moveCueToTrack(multi, 'D', T2, 12000);
+    expect(ok.ok).toBe(true);
+    expect(ok.cues!.find((c) => c.id === 'D')!.trackId).toBe(T2);
+
+    const conflict: Cue[] = [mkCue('D', 0, 2000, '对白'), mkCue('S', 1000, 3000, '音效', T2)];
+    const bad = moveCueToTrack(conflict, 'D', T2, 12000);
+    expect(bad.ok).toBe(false);
+    expect(bad.error).toContain('重叠');
+  });
+
+  it('新增/重命名/删除轨（删除仅限空轨且至少保留一轨）', () => {
+    const tracks: Track[] = [{ id: T1, name: '对白', color: '#4f8cff' }];
+    const added = addTrack(tracks, '音效');
+    expect(added.tracks).toHaveLength(2);
+    expect(added.track.name).toBe('音效');
+
+    expect(renameTrack(added.tracks, added.track.id, '  ').ok).toBe(false);
+    const renamed = renameTrack(added.tracks, added.track.id, '音效轨');
+    expect(renamed.ok).toBe(true);
+    expect(renamed.tracks![1].name).toBe('音效轨');
+
+    // 空轨可删
+    expect(deleteTrack(renamed.tracks!, [], added.track.id).ok).toBe(true);
+    // 只剩一轨不可删
+    expect(deleteTrack(tracks, [], T1).ok).toBe(false);
+    // 有字幕的轨不可删
+    expect(deleteTrack(added.tracks, [mkCue('D', 0, 1000, 'x', added.track.id)], added.track.id).ok).toBe(false);
   });
 });

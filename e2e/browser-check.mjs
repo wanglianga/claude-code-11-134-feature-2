@@ -295,7 +295,7 @@ try {
   const dlPath = await download.path();
   const pkg = JSON.parse(fs.readFileSync(dlPath, 'utf8'));
   check('导出包格式与修订绑定',
-    pkg.format === 'cc-subtitle-workbench/package' && pkg.schemaVersion === 1 && pkg.revision === st.revision,
+    pkg.format === 'cc-subtitle-workbench/package' && pkg.schemaVersion === 2 && pkg.revision === st.revision,
     `rev=${pkg.revision} live=${st.revision}`);
   check('导出包含显示参数与测量说明',
     pkg.display.fontSize === 46 && pkg.display.aspect === '16:9' && !!pkg.display.box &&
@@ -337,6 +337,140 @@ try {
   st = await state();
   check('撤销按钮回退新增（条数与修订复原）', st.revision === revBeforeAdd && st.cues.length === 2,
     `rev=${st.revision} n=${st.cues.length}`);
+
+  /* ==================================================================
+   * 多轨叠字布局：10s 对白 + 其间 1s 音效注，三个合法槽
+   * ================================================================== */
+  await page.click('[data-testid=btn-stack-sample]');
+  await page.waitForFunction(
+    () => { const s = window.__WB__?.getState(); return s && s.cues.length === 2 && s.durationMs > 11000; },
+    null, { timeout: 120000 },
+  );
+  await page.waitForFunction(() => window.__WB__.getState().fontReady === true, null, { timeout: 15000 });
+  await sleep(500);
+  st = await state();
+  check('叠字示例载入：双轨两句（10s 对白 + 1s 音效）',
+    st.tracks.length === 2 &&
+    st.cues.some((c) => c.id === 'cue-dialogue' && c.startMs === 1000 && c.endMs === 11000 && c.trackId === 'track-dialogue') &&
+    st.cues.some((c) => c.id === 'cue-sfx' && c.startMs === 5000 && c.endMs === 6000 && c.trackId === 'track-sfx'),
+    JSON.stringify(st.cues.map((c) => [c.id, c.trackId, c.startMs, c.endMs])));
+  check('叠字示例三个合法槽', JSON.stringify(st.stack.slotTops) === '[700,820,940]' && st.stack.minGapYPx === 12,
+    JSON.stringify(st.stack));
+
+  const stackLayout = async () => page.evaluate(() => window.__WB__.getStackLayout());
+  let sl = await stackLayout();
+  check('逐边界核活动集合：三段 [1000,5000)/[5000,6000)/[6000,11000)',
+    sl.segments.length === 3 &&
+    JSON.stringify(sl.segments.map((s) => [s.startMs, s.endMs])) === '[[1000,5000],[5000,6000],[6000,11000]]' &&
+    JSON.stringify(sl.segments.map((s) => s.activeCueIds)) ===
+      JSON.stringify([['cue-dialogue'], ['cue-dialogue', 'cue-sfx'], ['cue-dialogue']]),
+    JSON.stringify(sl.segments.map((s) => [s.startMs, s.endMs, s.activeCueIds])));
+  const slotOf = (layout, segIdx, cueId) => layout.segments[segIdx].assignments.find((a) => a.cueId === cueId)?.slot;
+  check('保留法：对白全程槽 2、音效中段槽 0，跳位数 0、总偏好代价 0',
+    slotOf(sl, 0, 'cue-dialogue') === 2 && slotOf(sl, 1, 'cue-dialogue') === 2 && slotOf(sl, 2, 'cue-dialogue') === 2 &&
+    slotOf(sl, 1, 'cue-sfx') === 0 && sl.jumpCount === 0 && sl.totalCost === 0 && sl.ok === true,
+    `jumps=${sl.jumpCount} cost=${sl.totalCost}`);
+  check('位置依据：首段新排、中段对白保留 + 音效新排、末段保留',
+    sl.segments[0].assignments[0].reason === 'placed' &&
+    sl.segments[1].assignments.find((a) => a.cueId === 'cue-dialogue').reason === 'kept' &&
+    sl.segments[1].assignments.find((a) => a.cueId === 'cue-sfx').reason === 'placed' &&
+    sl.segments[2].assignments[0].reason === 'kept');
+  check('逐片段复检（引擎自检）无问题', Array.isArray(sl.verifyIssues) && sl.verifyIssues.length === 0,
+    JSON.stringify(sl.verifyIssues));
+  const seg2d = sl.segments[1].assignments.find((a) => a.cueId === 'cue-dialogue');
+  const seg2s = sl.segments[1].assignments.find((a) => a.cueId === 'cue-sfx');
+  check('中段两框落在槽固定顶边且保持垂直间距（148px ≥ 12px）',
+    seg2d.rect.y === 940 && seg2s.rect.y === 700 &&
+    (seg2d.rect.y - (seg2s.rect.y + seg2s.rect.h)) >= 12 &&
+    seg2d.rect.y + seg2d.rect.h <= 1080,
+    JSON.stringify({ d: seg2d.rect, s: seg2s.rect }));
+
+  // 画面与面板
+  await wbCall('seek', 5500);
+  await waitSettledTime(5500);
+  check('t=5500 双轨同时可见（对白 + 音效）',
+    JSON.stringify(await page.evaluate(() => window.__WB__.getVisibleCueIds())) === '["cue-dialogue","cue-sfx"]',
+    JSON.stringify(await page.evaluate(() => window.__WB__.getVisibleCueIds())));
+  const inkStack = await canvasInk();
+  check('t=5500 Canvas 同时绘制两个字幕框（非透明像素>500）', inkStack > 500, `ink=${inkStack}`);
+  check('时间轴渲染两条泳道', (await page.locator('[data-testid=track-lane]').count()) === 2);
+  check('句表按轨分组渲染两组', (await page.locator('[data-testid=cue-track-group]').count()) === 2);
+  check('布局面板显示跳位数 0 与总代价 0',
+    (await page.locator('[data-testid=layout-jump-count]').textContent()) === '0' &&
+    (await page.locator('[data-testid=layout-total-cost]').textContent()) === '0');
+  check('布局面板当前片段列出两句及位置依据',
+    (await page.locator('[data-testid=layout-row]').count()) === 2 &&
+    (await page.locator('[data-testid=reason-cue-dialogue]').textContent()).includes('保留'));
+  await page.screenshot({ path: `${SHOT_DIR}/10-stack-sample-5500.png` });
+
+  // 锁定：锁仅缩小允许槽，仍与全部活动字幕合验
+  await page.evaluate(() => window.__WB__.setPlacement('cue-dialogue', { lockedSlot: 2 }));
+  await sleep(300);
+  sl = await stackLayout();
+  check('锁定对白到槽 2：布局仍可行且槽位不变', sl.ok && slotOf(sl, 1, 'cue-dialogue') === 2 && sl.jumpCount === 0);
+  check('句表出现锁定徽标', (await page.locator('.lock-badge').count()) >= 1);
+  await page.evaluate(() => window.__WB__.setPlacement('cue-sfx', { lockedSlot: 2 }));
+  await sleep(300);
+  sl = await stackLayout();
+  check('两句都锁槽 2 → 与全部活动字幕合验后不可行', sl.ok === false && sl.segments[1].ok === false,
+    JSON.stringify(sl.segments[1].failure));
+  check('不可行片段给出具体活动集合与冲突原因',
+    sl.segments[1].failure &&
+    JSON.stringify(sl.segments[1].failure.active.map((a) => a.cueId).sort()) === '["cue-dialogue","cue-sfx"]' &&
+    sl.segments[1].failure.reasons.length > 0);
+  check('舞台出现布局不可行徽标（不绘制字幕框）', await page.locator('[data-testid=layout-failure-badge]').isVisible());
+  let pkgLive = await page.evaluate(() => window.__WB__.exportPackage());
+  check('锁定冲突时导出校验 publishable=false', pkgLive.validation.publishable === false &&
+    pkgLive.validation.layoutFailures.length > 0);
+  await page.screenshot({ path: `${SHOT_DIR}/11-stack-lock-conflict.png` });
+  await page.evaluate(() => window.__WB__.setPlacement('cue-sfx', { lockedSlot: null }));
+  await sleep(300);
+  sl = await stackLayout();
+  check('解锁音效后恢复可行（对白仍锁槽 2）', sl.ok === true && sl.jumpCount === 0);
+  await page.evaluate(() => window.__WB__.setPlacement('cue-dialogue', { lockedSlot: null }));
+  await sleep(200);
+
+  // 只剩一个槽且两框同在 → 无法发布
+  await page.evaluate(() => window.__WB__.setStack({ slotTops: [700] }));
+  await sleep(300);
+  sl = await stackLayout();
+  check('只剩一个槽：中段两框同在 → 不可行', sl.ok === false && sl.segments[1].ok === false &&
+    sl.segments[0].ok === true && sl.segments[2].ok === true);
+  pkgLive = await page.evaluate(() => window.__WB__.exportPackage());
+  check('单槽冲突时无法发布（publishable=false 且含冲突说明）',
+    pkgLive.validation.publishable === false &&
+    pkgLive.validation.layoutFailures[0].active.length === 2 &&
+    pkgLive.validation.layoutFailures[0].reasons.length > 0,
+    JSON.stringify(pkgLive.validation.layoutFailures[0]?.reasons));
+  check('布局面板展示失败片段的冲突原因', await page.locator('[data-testid=layout-failure-reason]').first().isVisible());
+  await page.screenshot({ path: `${SHOT_DIR}/12-stack-one-slot-infeasible.png` });
+  await page.evaluate(() => window.__WB__.setStack({ slotTops: [700, 820, 940] }));
+  await sleep(300);
+  sl = await stackLayout();
+  check('恢复三槽后布局重新可行', sl.ok === true && sl.jumpCount === 0 && sl.totalCost === 0);
+
+  // 导出叠字包并逐片段重读检查
+  const [download2] = await Promise.all([
+    page.waitForEvent('download', { timeout: 15000 }),
+    page.click('[data-testid=btn-export]'),
+  ]);
+  const dlPath2 = await download2.path();
+  const pkg2 = JSON.parse(fs.readFileSync(dlPath2, 'utf8'));
+  check('叠字导出包：双轨 + 分段 + 实际槽位',
+    pkg2.tracks.length === 2 &&
+    pkg2.stackLayout.segments.length === 3 &&
+    pkg2.stackLayout.jumpCount === 0 &&
+    pkg2.stackLayout.totalCost === 0 &&
+    pkg2.stackLayout.ok === true,
+    `segments=${pkg2.stackLayout.segments.length} jumps=${pkg2.stackLayout.jumpCount}`);
+  check('叠字导出包每句带 placement 且 publishable=true',
+    pkg2.cues.every((c) => c.placement && Array.isArray(c.placement.allowedSlots)) &&
+    pkg2.validation.publishable === true);
+  const verifyRemote = await page.evaluate((p) => window.__WB__.verifyPackage(p), pkg2);
+  check('重读导出包逐片段检查通过（verifyPackage 返回空）',
+    Array.isArray(verifyRemote) && verifyRemote.length === 0, JSON.stringify(verifyRemote));
+  fs.copyFileSync(dlPath2, `${SHOT_DIR}/stack-package.json`);
+  await page.screenshot({ path: `${SHOT_DIR}/13-stack-final.png` });
 } catch (err) {
   check('E2E 执行无异常', false, err?.stack || String(err));
   await page.screenshot({ path: `${SHOT_DIR}/error.png` }).catch(() => {});

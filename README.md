@@ -5,6 +5,11 @@
 支持本地视频导入、代码生成带时间标记的测试画面、文字/时间编辑、字素级拆分、
 相邻合并、撤销重做、IndexedDB 工程恢复，以及导出本题规定的 JSON 字幕包。
 
+本迭代新增**多轨叠字布局**：同一画面可同时出现对白与音效说明——各轨仍遵守
+轨内不重叠（跨轨允许时间交叠）；每条字幕框的宽高由当前字体与断行算出，
+落在用户给定的横向固定位置与纵向槽（槽有固定像素顶边）上，全部框保持在画幅内
+并维持指定垂直间距；短注出现/消失不会让长对白无缘无故跳位。
+
 技术栈：**React 18 + TypeScript（strict）+ Vite 5 + Canvas 2D + HTMLMediaElement + IndexedDB + Vitest**。
 无后端、无账号、无外部服务；所有数据只保存在本机浏览器。
 
@@ -27,7 +32,7 @@ npm run build
 # 4. 本地预览生产包（http://localhost:4173）
 npm run preview
 
-# 5. 核心逻辑单元测试（Vitest，纯函数，58 个用例）
+# 5. 核心逻辑单元测试（Vitest，纯函数，92 个用例）
 npm test            # 单次运行
 npm run test:watch # 监听模式
 
@@ -52,141 +57,200 @@ docker compose up --build
 ## 3. 测试账号 / 测试数据
 
 本应用是**纯本地工具，没有登录与账号体系**，因此没有测试账号；数据全部在浏览器 IndexedDB。
-题目要求的标准测试夹具已内置为一键示例：
+两个一键示例覆盖了题目要求的验证夹具：
 
-- 打开应用 → 欢迎页点击 **「🧪 载入规范示例 A/B」**（顶栏也有同名按钮）。
-- 应用会用 Canvas + MediaRecorder **代码生成一段恰好 5000ms、烧录时间戳/秒区间刻度/时间尺的 WebM**
-  （首次约录制 5 秒，之后 Blob 存入 IndexedDB 复用），并载入规范字幕：
+- **「🧪 规范示例 A/B」**（单轨，5000ms 媒体）：A=`[0,1000)`、B=`[2000,3000)`，用于拖动冲突两路策略复现。
+- **「🧱 多轨叠字示例」**（本题验证夹具，12000ms 媒体，首次生成约需 12 秒录制）：
 
-  | 句 | id | 区间 [startMs, endMs) | 原文 |
-  | --- | --- | --- | --- |
-  | A | `cue-A` | `[0, 1000)` | `A 句：从零毫秒开始` |
-  | B | `cue-B` | `[2000, 3000)` | `B 句：两秒位置的标记` |
+  | 句 | 轨 | 区间 [startMs, endMs) | 偏好槽 | 允许槽 |
+  | --- | --- | --- | --- | --- |
+  | `cue-dialogue`（10 秒长对白） | 对白 | `[1000, 11000)` | 槽 2 | 0/1/2 |
+  | `cue-sfx`（1 秒音效注） | 音效 | `[5000, 6000)` | 槽 0 | 0/1/2 |
 
-- 也可点击 **「🎞️ 生成测试画面」** 只生成 5000ms 标记视频；或 **「📁 导入本地视频」** 选择任意浏览器可播放的 mp4/webm/mov（视频 Blob 同样存入 IndexedDB）。
-- 自动化验证钩子：页面控制台/Playwright 内可使用 `window.__WB__`（`getState / getVisibleCueId / seek / drag / split / mergeNext / exportPackage / undo ...`），仅供本机验证。
+  三个合法槽（顶边 700/820/940px，最小垂直间距 12px）。期望行为：**对白全程固定槽 2，
+  音效只在中段 `[5000,6000)` 落槽 0，跳位数 0、总偏好代价 0**；在设置里把槽删到只剩一个，
+  中段两框同在 → 布局不可行 → 导出被阻止并给出具体活动集合与冲突。
+
+- 也可「🎞️ 生成测试画面」（5000ms 标记视频）或「📁 导入本地视频」（Blob 存 IndexedDB）。
+- 自动化验证钩子：`window.__WB__`（`getState / getVisibleCueIds / getStackLayout / seek / drag /
+  split / mergeNext / setPlacement / setStack / addTrack / moveCueToTrack / exportPackage /
+  verifyPackage / undo ...`），仅供本机验证。
 
 ## 4. 本题规则的实现位置与行为约定
 
 ### 4.1 时间与可见性（`src/core/time.ts`、`src/hooks/usePlayer.ts`）
 
 - 媒体时间唯一来源：`Math.floor(video.currentTime * 1000)`，由 `requestAnimationFrame` 每帧读取真实 `currentTime`。
-- 可见字幕严格满足 `startMs <= tMs && tMs < endMs`：**恰到出点即消失**（t=1000 时 A 不再显示）。
-- 入/出点为**整数毫秒**；`start >= 0`、`end > start`、`end <= 媒体时长`；单轨、**不得重叠**，相邻端点允许（`A.end === B.start`）。
+- 可见字幕严格满足 `startMs <= tMs && tMs < endMs`：**恰到出点即消失**；多轨下同一时刻可有多条可见
+  （`visibleCuesAt` 返回全部，按 `(startMs, endMs, id)` 稳定排序）。
+- 入/出点为**整数毫秒**；`start >= 0`、`end > start`、`end <= 媒体时长`；**轨内不得重叠**，相邻端点允许；
+  **跨轨允许时间交叠**（`validateAllTracks` 逐轨校验 + 未知轨检查）。
 - seek 发起后置「定位中…」徽标，由媒体元素 `seeking/seeked` 事件（配合真实 `currentTime` 校验快速连续 seek）清除；
-  **不使用墙钟延迟推算新媒体位置**。暂停状态下拖动时间轴同样直接赋值 `currentTime`，高亮/Canvas/句表全部由当前时间纯函数派生，跳回后不残留上一句。
+  **不使用墙钟延迟推算新媒体位置**。
 
-### 4.2 断行与显示参数（`src/core/layout.ts`、`src/components/SubtitleCanvas.tsx`、`src/hooks/useLayouts.ts`）
+### 4.2 多轨叠字布局（`src/core/stackLayout.ts`、`src/core/stackDoc.ts`、`src/hooks/useLayouts.ts`）
 
-- 画幅（16:9 / 9:16 / 1:1 / 4:3 / 21:9，逻辑坐标系长边基准见 `FRAME_SIZES`）、字幕框（对齐/边距/内边距/背景/圆角）、
-  字体（内置思源黑体 Noto Sans SC + 系统黑体/宋体/等宽）、字号、最大行数均由用户在右侧面板给定，随工程与导出包保存。
-- 字体加载后用 **Canvas 2D `measureText` 实际测量**（`document.fonts.load` + `fonts.ready` + `loadingdone`，并有 2.5s 兜底）；
-  字体晚就绪时先以回退字体测量并标记 `fontReady=false`，就绪后自动重测、重绘。
-- 断行固定**从左到右贪心尽量装满**；用 `Intl.Segmenter` grapheme 粒度切分，**绝不拆开显示字素**
-  （`e + U+0301` 组合簇、emoji ZWJ 序列整体保留）。
-- ASCII 词（连续 ASCII 非空白字素）默认整体在词边界换行；**仅当该词自身宽度超过整行可用宽度时，才按字素逐字符拆**。
-- 显式 `\n`（合并产生）为硬换行；原文永不删字、缩字。
-- 行数 `> maxLines` 时布局标记 `overflow`：Canvas 红框提示、句表面板与导出校验报告超限，
-  **导出按钮被阻止并列出超限句**，不自动删改文字。
-- Canvas  backing store 为画幅逻辑分辨率，CSS 盒按 `object-fit: contain` 计算出的视频实际矩形对齐，保证字幕与画面同位。
+- **框尺寸**：每条字幕的框宽 = 最宽行实测宽度 + 左右内边距，框高 = 行数 × 行高 + 上下内边距；
+  断行由 Canvas `measureText` 在字体就绪后实测（字体晚就绪时先回退测量、就绪后自动重测重排）。
+- **横向固定位置**：每条字幕由用户给定锚点（左/中/右）+ 逻辑像素偏移；若会把框推出画幅，
+  确定性地夹回画幅内（布局结果中标记 `xClamped`）。
+- **纵向槽**：槽号 = `settings.stack.slotTops` 下标，槽有**固定像素顶边**；每条字幕有偏好槽与
+  允许的整数槽集合；框顶边 = 槽顶边，且 `顶边 + 框高 ≤ 画幅高` 的槽才可用。
+- **间距**：横向相交的两个框必须保持 `minGapYPx` 垂直间距（横向不相交则互不约束）。
+- **时间分段**：活动集合只在任一句起止边界改变；半开区间下**先移除结束句再加入开始句**
+  （`computeSegments`），片段内部活动集合与位置保持不变。
+- **实现者选定的策略：保留法（retain）**。两路候选中题目描述的「每片段完整重排」未实现，
+  选择保留法的理由：题面首要诉求是「短注消失后整屏文字不无缘无故跳来跳去」，保留法直接
+  消灭非必要跳位；其代价（偏好距离可能偏大）在状态面板与导出包中如实展示。
+  引擎流程（`layoutRetain`）：
+  1. 固定上一片段中仍合法（仍活动、槽仍被允许、框仍落在画幅内、互不冲突）的已有位置；
+  2. 新增句按 `(入点, 出点, id)` 稳定顺序补排「偏好代价最小、槽号最小」的可行槽；
+  3. 任一新增句无槽可放 → 放开全体，用完整求解器求**偏好距离总和最小**的可行解
+     （`solveSegment`，DFS + 代价剪枝，探索上限 40 万节点，超限走贪心兜底——仍保证不碰撞不省略）；
+  4. 完整求解仍失败 → 该片段标记不可行，输出**具体活动集合与冲突原因**（`analyzeInfeasible`：
+     哪句没有可放槽、哪两句在任何槽组合下都相碰），**不省略字幕、不产出碰撞或出画幅的框**，
+     舞台上只显示警告徽标，导出被阻止。
+- **平局裁决**：完整求解按字幕 id（身份）排序、槽号升序枚举，同一代价取字典序最小槽向量，
+  结果稳定可复算（单测固定：`a`/`b` 同偏好同槽时 `a→槽0、b→槽1`）。
+- **位置依据**：每条分配记录 `kept`（跨段保留）/ `placed`（本段新排）/ `resolved`（保留失败全体重排），
+  在「叠字布局」面板与导出包中逐句列出。
+- **锁定**：用户可锁某条字幕位置——锁仅把生效允许槽缩小为锁定槽（`lockedSlot`），
+  仍与全部活动字幕一起合验；两句锁同一槽 → 不可行并报告冲突。
+- **失效**：布局是「文档 + 显示参数」的纯函数（`computeStackLayout`），改变字号、框宽（内边距/边距）、
+  槽设置或任何时间都会触发全新计算，旧布局自然失效；槽集合临时缩小时只裁剪计算输入，
+  不破坏工程中保存的偏好/允许槽（槽恢复后原布局复原，E2E 已验证）。
+- **统计**：逐段偏好代价、总偏好代价、跳位数（相邻片段间仍活动但槽位变化的句数），
+  面板与导出包均可核对；`verifyStackLayout` 对每个片段复检（活动集合一个不少、槽合法、
+  在画幅内、间距满足、代价与跳位数一致）。
 
-### 4.3 拆分 / 合并 / 来源关系（`src/core/cues.ts`、`src/components/SplitDialog.tsx`）
+### 4.3 断行与显示参数（`src/core/layout.ts`、`src/components/SubtitleCanvas.tsx`）
 
-- 拆分必须同时满足：拆分时刻为**严格内部整数毫秒** `start < splitMs < end`；文本边界为**严格内部字素边界** `0 < g < graphemeCount`
-  （对话框以字素芯片 + 间隙按钮 + 滑块选择，实时预览左右文）。
-- 两个子句写入 `source: { kind:'split', parentId, rootId, splitTimeMs, graphemeIndex }`，保留来源关系；可 Ctrl+Z 撤销。
-- 合并只接受**轨道连续且时间端点严格相等**的两句，合并文本为 `` `${a.text}\n${b.text}` ``（连接**原文**而非显示行），
-  记录 `source: { kind:'merge', childIds }`。句表每行有「合并下句」，编辑器中有相邻合并按钮（不满足时禁用并说明）。
+- 画幅（16:9 / 9:16 / 1:1 / 4:3 / 21:9）、字幕框（边距/内边距/背景/圆角）、字体、字号、最大行数、
+  槽位与间距均由用户在右侧面板给定，随工程与导出包保存。
+- 断行固定**从左到右贪心尽量装满**；`Intl.Segmenter` 字素粒度切分，**绝不拆开显示字素**；
+  ASCII 词默认整词换行，仅当该词自身宽过整行时逐字素拆；显式 `\n` 为硬换行；原文永不删字、缩字。
+- 行数 `> maxLines` 时布局标记 `overflow`：Canvas 红框提示、导出校验报告超限并**阻止发布**。
+- Canvas backing store 为画幅逻辑分辨率，CSS 盒按 `object-fit: contain` 对齐视频实际矩形；
+  同一时刻的全部活动框按叠字布局给出的实际槽位矩形绘制，与导出包 `stackLayout.segments` 同源。
 
-### 4.4 整句拖动与冲突策略（`src/core/drag.ts`、`src/components/Timeline.tsx`、`src/components/DragPreviewDialog.tsx`）
+### 4.4 拆分 / 合并 / 来源关系（`src/core/cues.ts`）
 
-- 时间轴上拖动字幕块 = 整句移动：**保持原持续时间、只向后（时间增大）移动**；向前改时用两侧入/出点手柄或数字输入（不重叠才保存）。
-- 实现者选定的**默认提交策略为「夹紧（clamp）」**：把选句起点夹到原始顺序紧邻后句允许的最近位置
-  （`newEnd <= next.start`，相邻允许）并受媒体末端约束，**其他句时标完全不变**，未必到达指针目标。
-- 同时完整实现并测试了题目描述的**「联动推送（cascade）」**：优先到达指针目标，把所有受碰撞后句依次推到前句结束处，
-  未碰撞后句保持不动。
-- 两种策略在松开拖动后都**先产出完整预演**（每一条受影响句的旧/新区间与 Δms），在确认对话框中可切换策略对比；
-  用户点击「确认原子提交」后才一次性写入（单个撤销步）。**联动不是静默副作用**。
-- 指针原始目标终点超出媒体末端时，所选方案**整次拒绝**（对话框/Toast 说明），不截短、不删句；提交前还有 `validateTrack` 防御校验。
-- 规范样例（媒体 5000，A=[0,1000)、B=[2000,3000)，A 拖到 2500）：
-  - 夹紧：**A → [1000,2000)，B 保持 [2000,3000)**；
-  - 联动：**A → [2500,3500)，B → [3500,4500)**。
-  两组数值均由单元测试固定（`test/drag.test.ts`），浏览器 E2E 也通过真实鼠标拖动与 `window.__WB__.drag` 核验。
+- 拆分必须同时满足：拆分时刻为**严格内部整数毫秒**；文本边界为**严格内部字素边界**；
+  两个子句保留来源关系，并**继承原句的轨与放置参数**。
+- 合并只接受**同轨、时间端点严格相等且轨内连续**的两句，合并文本为 `` `${a.text}\n${b.text}` ``，
+  合并句继承前句的轨与放置参数。
 
-### 4.5 撤销 / 恢复 / 导出一致性（`src/state/useProjectStore.ts`、`src/storage/idb.ts`、`src/core/exportPackage.ts`）
+### 4.5 整句拖动与冲突策略（`src/core/drag.ts`、`src/components/Timeline.tsx`）
 
-- 每次原子提交产生递增 `revision`；打字与滑块连续编辑通过 coalesceKey 合并为一步撤销；Ctrl/Cmd+Z、Ctrl+Shift+Z / Ctrl+Y、按钮均可撤销重做；Ctrl+S 立即保存。
-- 文档（含全部字幕、显示参数、修订号）与媒体 Blob 存 IndexedDB（库 `subtitle-workbench`，store `kv` / `blobs`），
-  编辑后 500ms 防抖自动保存；重开页面出现「恢复工程」卡片，恢复后连同媒体 Blob 一起还原。
-- 导出的 `subtitle-package/v1` JSON 绑定**点击导出瞬间捕获的文档修订快照**：导出过程中继续编辑产生的新修订不会进入该包
-  （`test/export.test.ts` 覆盖快照解耦）。包内保存原文（含 `\n`）、全部显示参数、测量字体说明与每句断行结果；
-  重读工程/换字体会**重新测量**，包内 `measurement.note` 明确不承诺跨字体像素完全一致。
-- 导出前做轨道校验 + 行数超限校验，`validation.publishable=false` 时阻止下载。
+- 时间轴按轨分泳道渲染；拖动规划**只在同轨子集上进行**（轨内不重叠；跨轨交叠互不影响），
+  提交时与其他轨合并并做 `validateAllTracks` 防御校验。
+- 默认提交策略仍为**夹紧（clamp）**，联动推送（cascade）完整实现并可在预演对话框切换；
+  两路都先产出完整预演，用户确认后才原子提交（单个撤销步）。
+- 规范样例数值不变：夹紧 A→[1000,2000)/B 不变；联动 A→[2500,3500)/B→[3500,4500)。
 
-### 4.6 JSON 字幕包结构（`format: "cc-subtitle-workbench/package"`, `schemaVersion: 1`）
+### 4.6 撤销 / 恢复 / 导出一致性（`src/state/useProjectStore.ts`、`src/storage/idb.ts`、`src/core/migrate.ts`）
+
+- 每次原子提交产生递增 `revision`；连续编辑通过 coalesceKey 合并为一步撤销；Ctrl/Cmd+Z、
+  Ctrl+Shift+Z / Ctrl+Y、按钮均可撤销重做；Ctrl+S 立即保存。
+- 文档（含全部轨、字幕、放置参数、显示参数、修订号）与媒体 Blob 存 IndexedDB；
+  旧版本（单轨、无放置参数）文档恢复时经 `migrateDoc` 自动迁移为当前结构。
+- 导出的 JSON 包绑定**点击导出瞬间捕获的文档修订快照**；导出前做轨道校验 + 行数超限校验 +
+  叠字布局可行性校验，`validation.publishable=false` 时阻止下载并列出具体原因。
+
+### 4.7 JSON 字幕包结构（`format: "cc-subtitle-workbench/package"`, `schemaVersion: 2`）
 
 ```jsonc
 {
   "format": "cc-subtitle-workbench/package",
-  "schemaVersion": 1,
-  "revisionId": "rev-3",
-  "revision": 3,
+  "schemaVersion": 2,
+  "revisionId": "rev-1",
+  "revision": 1,
   "exportedAt": "2026-12-02T00:00:00.000Z",
-  "media": { "name": "...webm", "durationMs": 5000, "kind": "sample", "mime": "video/webm", "width": 1280, "height": 720 },
+  "media": { "name": "...webm", "durationMs": 12000, "kind": "sample", "mime": "video/webm" },
+  "tracks": [ { "id": "track-dialogue", "name": "对白", "color": "#4f8cff" },
+              { "id": "track-sfx", "name": "音效", "color": "#ffb020" } ],
   "display": {
-    "aspect": "16:9",
-    "frame": { "width": 1920, "height": 1080 },
-    "fontFamilyId": "noto-sans-sc",
-    "fontString": "700 46px \"Noto Sans SC\", ...",
-    "fontSize": 46, "maxLines": 2, "lineHeightRatio": 1.4,
-    "box": { "marginXRatio": 0.06, "align": "bottom", "paddingX": 28, "bgOpacity": 0.55, /* ... */ }
+    "aspect": "16:9", "frame": { "width": 1920, "height": 1080 },
+    "fontFamilyId": "noto-sans-sc", "fontString": "...", "fontSize": 46,
+    "maxLines": 2, "lineHeightRatio": 1.4,
+    "box": { "marginXRatio": 0.06, "paddingX": 28, "paddingY": 14, /* ... */ },
+    "stack": { "slotTops": [700, 820, 940], "minGapYPx": 12 }
   },
   "measurement": { "engine": "canvas2d-measureText", "fontReady": true, "note": "..." },
   "timingRule": {
     "unit": "integer-ms",
     "visibleCondition": "startMs <= floor(currentTime*1000) < endMs",
-    "trackCount": 1, "overlapAllowed": false, "adjacentEndpointsAllowed": true
+    "trackCount": 2,
+    "intraTrackOverlapAllowed": false,
+    "crossTrackOverlapAllowed": true,
+    "adjacentEndpointsAllowed": true
   },
   "cues": [
     {
-      "id": "cue-A", "startMs": 0, "endMs": 1000, "durationMs": 1000,
-      "text": "A 句：从零毫秒开始",
+      "id": "cue-dialogue", "trackId": "track-dialogue",
+      "startMs": 1000, "endMs": 11000, "durationMs": 10000,
+      "text": "长对白：……",
       "source": { "kind": "original" },
+      "placement": { "xAnchor": "center", "xOffsetPx": 0,
+                     "preferredSlot": 2, "allowedSlots": [0, 1, 2], "lockedSlot": null },
       "layout": { "lineCount": 1, "maxLines": 2, "overflow": false,
-                  "lines": [ { "text": "A 句：从零毫秒开始", "widthPx": 512.3 } ] }
+                  "lines": [ { "text": "长对白：……", "widthPx": 1334 } ] }
     }
   ],
-  "validation": { "trackIssues": [], "overflowCueIds": [], "publishable": true }
+  "stackLayout": {
+    "strategy": "retain",
+    "ok": true, "totalCost": 0, "jumpCount": 0,
+    "segments": [
+      { "startMs": 1000, "endMs": 5000, "activeCueIds": ["cue-dialogue"], "ok": true, "cost": 0,
+        "assignments": [ { "cueId": "cue-dialogue", "slot": 2, "reason": "placed", "cost": 0,
+                           "rect": { "x": 265, "y": 940, "w": 1390, "h": 92 } } ] },
+      { "startMs": 5000, "endMs": 6000, "activeCueIds": ["cue-dialogue", "cue-sfx"], "ok": true, "cost": 0,
+        "assignments": [ { "cueId": "cue-dialogue", "slot": 2, "reason": "kept", "cost": 0, "rect": { "...": "..." } },
+                         { "cueId": "cue-sfx", "slot": 0, "reason": "placed", "cost": 0, "rect": { "...": "..." } } ] },
+      { "startMs": 6000, "endMs": 11000, "activeCueIds": ["cue-dialogue"], "ok": true, "cost": 0,
+        "assignments": [ { "cueId": "cue-dialogue", "slot": 2, "reason": "kept", "cost": 0, "rect": { "...": "..." } } ] }
+    ]
+  },
+  "validation": { "trackIssues": [], "overflowCueIds": [], "layoutFailures": [],
+                  "layoutVerifyIssues": [], "publishable": true }
 }
 ```
+
+- **预览与导出包保留完整时间分段和实际槽位**（每片段的活动集合、槽号、矩形、位置依据、代价）。
+- `verifyPackageSegments(pkg)`（导出模块内，页面 `__WB__.verifyPackage` 也可调用）**重读逐片段检查**：
+  由包内字幕时间重算分段并比对活动集合，逐分配核对槽号合法、框在画幅内、间距满足、
+  框尺寸与断行数据自洽、代价与跳位数一致——而不是只截取一个无冲突画面。
 
 ## 5. 目录结构
 
 ```
 src/
   core/            纯领域逻辑（与 React/DOM 解耦，可单测）
-    types.ts       类型、默认显示参数、字体选项、画幅尺寸、font 字符串
-    time.ts        currentTime→ms、可见性、轨道校验、坐标换算、时间码
+    types.ts       类型、默认显示参数、轨/槽/放置参数、字体选项、画幅尺寸
+    time.ts        currentTime→ms、可见性、轨/多轨校验、坐标换算、时间码
     grapheme.ts    Intl.Segmenter 字素切分与边界拆分
     layout.ts      贪心断行 + ASCII 词超长逐字素拆 + 超限标记
-    drag.ts        clamp / cascade 两路拖动规划与预演
-    cues.ts        入出点编辑、拆分、合并、删除、新增、修订号
-    exportPackage.ts  JSON 字幕包构建与下载
-    sample.ts      5000ms A/B 规范示例与空白工程
+    stackLayout.ts 叠字引擎：时间分段、完整求解器、保留法、冲突分析、逐片段复检
+    stackDoc.ts    文档→引擎桥接：框宽高/横向位置计算、computeStackLayout
+    drag.ts        clamp / cascade 两路拖动规划与预演（同轨子集）
+    cues.ts        入出点编辑、拆分、合并、删除、新增、跨轨移动、轨管理
+    exportPackage.ts  JSON 字幕包 v2 构建 + verifyPackageSegments 重读检查
+    migrate.ts     旧版本持久化文档迁移
+    sample.ts      5000ms A/B 规范示例、12000ms 多轨叠字示例、空白工程
     testPattern.ts Canvas 时间标记画面绘制 + MediaRecorder 生成 + Canvas 测量器
     uid.ts
   state/useProjectStore.ts  文档状态、撤销/重做（合并）、Toast、IDB 自动保存
   hooks/usePlayer.ts        video ref、rAF 时间同步、seek 定位状态机、播放控制
-  hooks/useLayouts.ts       字体就绪与布局 memo
-  lib/layouts.ts            共享测量器 + 按文档计算布局（预览/导出同路径）
+  hooks/useLayouts.ts       字体就绪 + 断行布局 + 叠字布局 memo
+  lib/layouts.ts            共享测量器 + 按文档计算断行（预览/导出同路径）
   storage/idb.ts            IndexedDB kv / blobs 存储
   components/       Header / WelcomeOverlay / PlayerStage / SubtitleCanvas /
                     Transport / Timeline / CueList / CueEditor / SettingsPanel /
-                    DragPreviewDialog / SplitDialog / ToastStack
+                    TrackBar / LayoutStatusPanel / DragPreviewDialog / SplitDialog / ToastStack
   App.tsx          接线、快捷键、导出快照、window.__WB__ 验证钩子
   main.tsx         入口（引入内置 Noto Sans SC 400/700）
   styles.css
-test/              Vitest：time / grapheme / layout / drag / cues / export（58 用例）
+test/              Vitest：time / grapheme / layout / stack / drag / cues / export（92 用例）
 e2e/browser-check.mjs  真实浏览器 Playwright 验证脚本（可选，见下）
 Dockerfile / docker-compose.yml / nginx.conf / .dockerignore
 ```
@@ -201,59 +265,61 @@ Dockerfile / docker-compose.yml / nginx.conf / .dockerignore
 npm test
 ```
 
-实际结果：**6 个测试文件、58 个用例全部通过**，覆盖：
+实际结果：**7 个测试文件、92 个用例全部通过**，覆盖：
 
-- `floorCurrentTimeMs` 取整与非法值；`start<=t<end` 在 999/1000/2000/3000 的可见性；
-  相邻端点允许、重叠/负时间/end<=start/超媒体/非整数校验。
-- 组合字符 `e+U+0301`、emoji ZWJ 字素完整性与严格边界拆分、无损拼回。
-- 贪心断行装满、硬换行、ASCII 词整词换行、ASCII 词宽过整行逐字素拆、
-  超长词与 CJK 混排填充、组合簇不拆、超 maxLines 标记 overflow 且不删字。
-- **规范样例两路拖动数值**：夹紧 A→[1000,2000)/B 不变；联动 A→[2500,3500)/B→[3500,4500)；
-  媒体末端溢出整次拒绝；只向后；联动链遇未碰撞句停止；越界链拒绝；来源字段保留。
-- 拆分双约束与来源关系；合并相邻/连续性/换行连接原文；时间编辑校验；新增句夹紧。
-- 导出包 schema、修订快照与后续编辑解耦、超限/重叠 `publishable=false`、JSON 稳定与字体测量说明。
+- `floorCurrentTimeMs` 取整与非法值；`start<=t<end` 边界可见性；多轨同时活动集合；
+  轨内重叠/跨轨交叠/未知轨校验。
+- 组合字符 `é`、emoji ZWJ 字素完整性与严格边界拆分、无损拼回。
+- 贪心断行装满、硬换行、ASCII 词整词换行/逐字素拆、组合簇不拆、超 maxLines 标记 overflow。
+- **叠字布局（`test/stack.test.ts`，25 用例）**：
+  - 时间分段：相邻端点先移除后加入、跨轨交叠分段、空隙空片段；
+  - 完整求解器：偏好距离总和最小、平局按字幕身份与槽号稳定裁决（`a→槽0、b→槽1`）、
+    横向不相交可同槽、垂直间距不足算冲突、槽顶边+框超画幅不可用；
+  - **保留法规范场景（10s 对白 + 1s 音效 + 三槽）**：逐边界核活动集合（三段）、
+    对白全程槽 2 不跳位、音效中段槽 0、垂直间距 148px ≥ 12px、总代价 0、跳位数 0、逐片段复检通过；
+  - 保留失败回退：保留位置挡住新增句 → 放开全体求可行解（`resolved`），
+    并用对照用例固定「完整重排会跳回偏好槽（跳位 2 次）而保留法不跳回（跳位 1 次）」的两路语义差异；
+  - **只剩一个槽且两框同在 → 不可行**：给出具体活动集合与冲突、不产出任何框、前后单句片段仍可行；
+  - 锁定：锁仅缩小允许槽、两句锁同槽不可行、`normalizePlacement` 锁校验；
+  - 失效：改字号/框内边距/时间后重算结果不同（旧布局失效）；
+  - 旧版本文档迁移与非法放置参数规范化。
+- 规范样例两路拖动数值（夹紧/联动）、媒体末端溢出整次拒绝、只向后、联动链规则。
+- 拆分双约束与来源关系；合并同轨相邻/连续性/换行连接原文；跨轨移动与轨管理。
+- 导出包 v2：schema、修订快照解耦、超限/重叠/布局不可行 `publishable=false`、
+  叠字分段与实际槽位在包内、`verifyPackageSegments` 重读逐片段检查（含 JSON 往返）。
 
 ### 6.2 类型检查与构建
 
 ```bash
 npm run typecheck   # tsc -b，strict + noUnusedLocals，实际通过（exit 0）
 npm run build       # tsc -b && vite build，实际成功：dist/ 产出 index.html、
-                    # assets/index-*.js（约 208 kB / gzip 70 kB）、CSS 与 Noto Sans SC 子集字体
+                    # assets/index-*.js（约 242 kB / gzip 82 kB）、CSS 与 Noto Sans SC 子集字体
 ```
 
 ### 6.3 真实浏览器验证（Playwright + Chromium headless-shell）
 
-在独立目录安装 `playwright@1.49.1` 与 chromium-headless-shell（本容器缺少的系统运行库以
-`apt-get download` + `dpkg-deb -x` 解压到 `/tmp/chrome-libs` 并通过 `LD_LIBRARY_PATH` 注入；
+在独立目录安装 `playwright@1.49.1` 与 chromium-headless-shell 131（本容器缺少的系统运行库
+libatk/libdrm/libgbm/libxkbcommon 等 12 个 deb 包从 deb.debian.org 逐个下载、
+`dpkg-deb -x` 解压到 `/tmp/chrome-libs` 并以 `LD_LIBRARY_PATH` 注入；
 headless-shell 二进制从 Playwright 官方 CDN 下载），对 `npm run preview`（http://127.0.0.1:4173）
 运行仓库内 `e2e/browser-check.mjs`（该脚本不进入项目 dependencies）。
 
 **实际运行记录（2026-12-02，Debian 12 容器 / Node 22.14 / Chromium 131 headless-shell）：
-仓库脚本 `e2e/browser-check.mjs` 一次跑通 `46/46 PASS、退出码 0`**，截图与导出包保存在
-`/tmp/wb-e2e/shots-final/`（9 张过程截图 + `export-package.json`）。覆盖结论：
+仓库脚本 `e2e/browser-check.mjs` 一次跑通 `73/73 PASS、退出码 0`**，截图与导出包保存在
+`/tmp/wb-e2e/shots-v2/`（13 张过程截图 + `export-package.json` + `stack-package.json`）。覆盖结论：
 
-- 欢迎页/一键示例：MediaRecorder 真实生成 5000ms 时间标记 WebM 并载入 A/B；字体就绪态翻转；
-  t=0 Canvas 字幕非透明像素 42748，t=1000 恰好出点时 Canvas 像素归零、句表无 active 行。
-- 边界与同步：990→A、1000→null（`timeMs=1000`）、2005→B、3005→null；快速 500→2500 连跳后稳定 B、
-  定位徽标消失；暂停中真实鼠标拖动时间轴到 2500 高亮为 B；播放 1.6s 后 `currentTime` 前进到 1551ms。
-- 拖动策略：真实鼠标拖 A 松开→预演框默认夹紧显示 `0–1000 → 1000–2000（+1000ms）`、仅 1 条受影响行，
-  确认后状态精确为 A[1000,2000)/B[2000,3000)、修订 +1，顶栏撤销按钮复原；
-  `window.__WB__.drag(...,2500,'clamp'|'cascade')` 精确得到题面两组数值
-  （夹紧 A[1000,2000) B 不变；联动 A[2500,3500) B[3500,4500)）；
-  UI 切换联动后预览两行（本环境鼠标坐标映射下目标为 2426，结果 A[2426,3426)/B[3426,4426)），
-  校验时长保持/相邻/不超末端且提交结果与预览逐值一致。
-- 字素拆分：写入 `café世界` 后拆分对话框显示 6 个芯片（组合簇 `é` 为一个芯片），
-  边界 4 + 时刻 500 时左预览 `café`（组合记号完整）、右预览 `世界`，确认后三句为
-  `[0,500)`/`[500,1000)`/B`[2000,3000)`；点「合并下句」得到 `café\n世界`。
-- 导出：真实下载 JSON，`format/schemaVersion/revision` 与当前修订一致（rev=4），
-  句子时间/原文逐字一致，`publishable=true`，包含 `display` 显示参数与 `measurement`，
-  合并句断行布局为 `["café","世界"]`。
-- 工程恢复：刷新后出现恢复卡片，恢复后字幕文本（含 `\n` 合并句）与媒体 Blob（IndexedDB）均还原、时长正确；
-  恢复后新增字幕→修订 +1，撤销按钮回退条数与修订；全程浏览器控制台无未预期错误。
-
-> 说明：E2E 首次运行曾暴露一个真实初始化缺陷——启动 loading 早返回导致 `<video>` 晚于播放器事件
-> 监听挂载，`loadedmetadata/seeked` 未绑定（定位态不清除、时长不更新）。已修复为「主树常驻 + 启动屏覆盖层」，
-> 并加固无 source 时的 seek 守卫；修复后上述 46 项全部通过。这也是坚持做真实浏览器验证的价值。
+- 既有单轨能力全部回归：恰到出点消失、快速跳句无残留、暂停拖时间、真实鼠标拖动两路策略
+  （夹紧 A[1000,2000)、联动 A[2500,3500)/B[3500,4500)）、字素拆分、合并、导出、IndexedDB 恢复。
+- **多轨叠字**：载入叠字示例（双轨两句、三槽）；逐边界核活动集合三段正确；
+  保留法对白全程槽 2、音效中段槽 0，跳位数 0、总代价 0；位置依据（新排/保留）逐句正确；
+  中段两框落槽固定顶边（700/940）且垂直间距 148px ≥ 12px；t=5500 双轨同时可见、
+  Canvas 同时绘制两个框（非透明像素 153808）；时间轴两泳道、句表按轨两组。
+- **锁定**：锁对白到槽 2 布局不变；两句都锁槽 2 → 不可行并给出具体活动集合与冲突、
+  舞台出现警告徽标且不绘制字幕框、导出 `publishable=false`；解锁后恢复。
+- **单槽两框同在 → 无法发布**：删到只剩一个槽后中段不可行、导出校验 `publishable=false`
+  且含冲突说明、布局面板展示失败原因；恢复三槽后布局重新可行（偏好/允许槽未被破坏）。
+- **导出叠字包**：双轨、3 个时间分段、实际槽位与位置依据齐全、`jumpCount=0`，
+  `__WB__.verifyPackage(pkg)` 重读逐片段检查返回空。
 
 运行方式（在项目外或安装可选依赖后）：
 
@@ -262,31 +328,39 @@ headless-shell 二进制从 Playwright 官方 CDN 下载），对 `npm run previ
 npm run preview
 # 终端 B（可选 E2E 依赖；脚本不进入项目 dependencies）
 mkdir -p /tmp/wb-e2e && cd /tmp/wb-e2e && npm i playwright@1.49.1
-npx playwright install chromium          # 若官方 CDN 慢，可设 PLAYWRIGHT_DOWNLOAD_HOST 镜像
-node /workspace/134/e2e/browser-check.mjs
-# 若 Chromium 缺系统库且无 root，可参考上文解压 deb + LD_LIBRARY_PATH 的方式，
+npx playwright install chromium-headless-shell   # 若镜像无此构件，用官方 CDN（默认）
+node /workspace/134-feature-2/e2e/browser-check.mjs
+# 若 Chromium 缺系统库且无 root，可参考 6.3 上文解压 deb + LD_LIBRARY_PATH 的方式，
 # 或直接在有完整桌面库的环境 / Docker 中运行。
 ```
 
 ### 6.4 人工验收清单（题目点名的易错点）
 
-1. **恰到出点**：把播放头停在某句 `endMs`（如 A=1000）：Canvas 字幕与句表高亮同时消失；停在 999 仍显示 A。
-2. **快速跳句**：连续点击不同句行/时间轴位置，最终高亮只落在最后目标句，「定位中」徽标在 `seeked` 后消失。
-3. **暂停中拖时间**：暂停状态拖动时间轴，画面字幕随实际 currentTime 切换，不残留上一句。
-4. **组合字符拆分**：把文字改成含 `café`（e+组合记号）或 emoji 的句子，拆分对话框中组合簇是一个芯片，拆分后两侧拼回原文。
-5. **字体晚就绪**：切换到内置/系统字体时面板显示「字体加载中」，就绪后状态变绿且 Canvas 按新字体重新断行。
-6. **导出期间继续编辑**：点击导出后（导出为同步快照构建 + 短字体等待）立即改字，下载的 JSON 仍属于点击时的修订。
-7. **拖动冲突**：载入示例拖 A 到 2500，先看预演表；默认夹紧提交得 A[1000,2000)；重载示例再拖并切「联动推送」得 A[2500,3500)/B[3500,4500)。
-8. **超限阻止发布**：把最大行数调到 1 或加长文字，Canvas 红框、导出被拦截并提示具体句；恢复后可导出。
-9. **工程恢复**：编辑后刷新页面，出现恢复卡片，恢复后字幕、样式与视频都在。
+1. **短注不挤长对白**：载入「叠字示例」，播放经过 5000ms（音效出现）与 6000ms（音效消失），
+   底部长对白纹丝不动；布局面板跳位数为 0。
+2. **逐边界活动集合**：在 4999/5000/5999/6000ms 分别暂停，5000–5999 间音效才出现，6000 整消失。
+3. **单槽无法发布**：设置里删掉两个槽 → 中段两框同在 → 舞台警告徽标、布局面板列出
+   活动集合与冲突、导出被阻止；加回槽后恢复。
+4. **锁定**：编辑器里锁定对白到某槽 → 句表出现 🔒 徽标，布局仍与全部活动字幕合验；
+   把音效也锁到同一槽 → 不可行并报告冲突。
+5. **槽位参考线**：设置里勾选「画面显示槽位参考线」，画面出现各槽顶边虚线与槽号。
+6. **横向固定位置**：把音效改为左对齐 + 偏移 100px，框移到画面左侧；与对白横向不相交时
+   即使同槽也可共存（可配合允许槽验证）。
+7. **改字号失效重排**：调大字号 → 框变高，布局立即重算；若槽装不下则报告不可行。
+8. **导出重读**：导出 JSON 后检查 `stackLayout.segments` 每片段的活动集合与槽位，
+   与页面「叠字布局」面板一致。
 
 ---
 
 ## 7. 已知边界（如实说明）
 
+- 叠字布局只实现**保留法**一路引擎（题目允许二选一）；「每片段完整重排」未实现，
+  两路语义差异由单元测试对照固定（完整重排短注离开会跳回偏好槽、跳位更多）。
+- 完整求解器为 DFS + 剪枝（探索上限 40 万节点），极端规模（活动句数 × 槽数乘积巨大）
+  超限时退化为贪心兜底：仍保证不碰撞、不省略，但偏好代价未必最小（结果中 `degraded` 标记）。
+- 横向位置超出画幅时确定性地夹回（标记 `xClamped`），不视为不可行。
 - 不适配所有字幕标准（SRT/ASS/VTT 导入导出不在范围）；只产出本题规定的 `cc-subtitle-workbench/package` JSON。
-- 单条字幕轨；不做多轨、不做语音识别、不做时间轴波形。
-- 代码生成测试画面依赖浏览器 `Canvas.captureStream` + `MediaRecorder`（Chrome/Edge/Firefox 现代版本支持；
-  本仓库验证使用 Chromium headless-shell）。
+- 代码生成测试画面依赖浏览器 `Canvas.captureStream` + `MediaRecorder`；叠字示例媒体 12000ms，
+  首次生成需约 12 秒实时录制（之后 Blob 存 IndexedDB 复用）。
 - 跨字体/跨机器的断行像素不保证一致；包内保存导出时实测宽度与字体信息，重读后按当前字体重新测量。
 - Docker 镜像在无 Docker 守护进程的交付环境中未实际构建；Dockerfile/compose 按标准多阶段写法提供，可在任意带 Docker 的环境一键构建。

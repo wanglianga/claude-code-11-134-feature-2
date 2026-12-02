@@ -1,9 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { planClampDrag, planCascadeDrag, planDragBundle } from '../src/core/drag';
 import type { Cue } from '../src/core/types';
+import { defaultPlacement } from '../src/core/types';
 
-const A: Cue = { id: 'cue-A', startMs: 0, endMs: 1000, text: 'A句', source: { kind: 'original' } };
-const B: Cue = { id: 'cue-B', startMs: 2000, endMs: 3000, text: 'B句', source: { kind: 'original' } };
+// 拖动规划在同轨子集上进行；测试夹具统一挂在对话轨
+function mkCue(id: string, startMs: number, endMs: number, text: string): Cue {
+  return { id, trackId: 'track-dialogue', startMs, endMs, text, source: { kind: 'original' }, placement: defaultPlacement(3) };
+}
+
+const A: Cue = mkCue('cue-A', 0, 1000, 'A句');
+const B: Cue = mkCue('cue-B', 2000, 3000, 'B句');
 const MEDIA = 5000;
 
 describe('题目规范样例：媒体 5000，A[0,1000) B[2000,3000)，A 拖到 2500', () => {
@@ -90,7 +96,7 @@ describe('拖动边界与拒绝规则', () => {
   it('联动链遇到未碰撞后句即停止，更后面的句保持不动', () => {
     // A[0,1000)，B[2000,3000)，C[3000,3200)；把 A 拖到 2500
     // A[2500,3500) 撞 B → B[3500,4500)；B 新终点 4500 撞 C(原 start 3000) → C 推到 [4500,4700)
-    const C: Cue = { id: 'cue-C', startMs: 3000, endMs: 3200, text: 'C句', source: { kind: 'original' } };
+    const C: Cue = mkCue('cue-C', 3000, 3200, 'C句');
     const plan = planCascadeDrag([A, B, C], 'cue-A', 2500, MEDIA);
     expect(plan.rejected).toBe(false);
     const byId = new Map(plan.resultCues.map((c) => [c.id, c]));
@@ -104,7 +110,7 @@ describe('拖动边界与拒绝规则', () => {
     // 构造 C[4400,4600)：B 推到 [3500,4500) 撞 C(start4400<4500) → C→[4500,4700) 合法；
     // 再加 D[4700,4900) 相邻不撞。改用 C[4500,4900)：B→[3500,4500) 与 C 端点相邻不撞。
     // 直接构造会越界的链：B 时长 2000 的情形
-    const BigB: Cue = { id: 'bigB', startMs: 2000, endMs: 4000, text: '长B', source: { kind: 'original' } };
+    const BigB: Cue = mkCue('bigB', 2000, 4000, '长B');
     // A 拖到 2500 → A[2500,3500)；BigB 原 [2000,4000) 碰撞 → 推到 [3500,5500) 超 5000
     const plan = planCascadeDrag([A, BigB], 'cue-A', 2500, MEDIA);
     expect(plan.rejected).toBe(true);
@@ -112,7 +118,7 @@ describe('拖动边界与拒绝规则', () => {
   });
 
   it('夹紧策略对相邻后句只能贴到其入点（A 与 B 相邻时拖不动）', () => {
-    const adjB: Cue = { id: 'cue-B', startMs: 1000, endMs: 2000, text: 'B', source: { kind: 'original' } };
+    const adjB: Cue = mkCue('cue-B', 1000, 2000, 'B');
     const plan = planClampDrag([A, adjB], 'cue-A', 500, MEDIA);
     expect(plan.rejected).toBe(false);
     const a = plan.resultCues.find((c) => c.id === 'cue-A')!;

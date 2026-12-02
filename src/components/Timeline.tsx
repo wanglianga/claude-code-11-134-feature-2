@@ -6,7 +6,7 @@ import { planDragBundle, type DragPlanBundle } from '../core/drag';
 interface TimelineProps {
   doc: ProjectDoc;
   timeMs: number;
-  visibleId: string | null;
+  visibleIds: Set<string>;
   selectedId: string | null;
   durationMs: number;
   onSelect: (cueId: string | null, seek?: boolean) => void;
@@ -36,11 +36,12 @@ type Session =
     };
 
 const TICK_STEP = 500;
+const LANE_HEIGHT = 40;
 
 export function Timeline({
   doc,
   timeMs,
-  visibleId,
+  visibleIds,
   selectedId,
   durationMs,
   onSelect,
@@ -57,6 +58,9 @@ export function Timeline({
 
   const duration = durationMs > 0 ? durationMs : doc.media?.durationMs ?? 0;
   const scale = duration > 0 && trackWidth > 0 ? trackWidth / duration : 0;
+
+  const laneIndexByTrack = new Map(doc.tracks.map((t, i) => [t.id, i]));
+  const laneOf = (cue: Cue) => laneIndexByTrack.get(cue.trackId) ?? 0;
 
   useEffect(() => {
     const el = trackRef.current;
@@ -89,9 +93,13 @@ export function Timeline({
       }
 
       if (s.kind === 'move') {
+        const cue = doc.cues.find((c) => c.id === s.cueId);
+        if (!cue) return;
         const desired = Math.round(ms - s.grabOffsetMs);
-        const bundle = planDragBundle(doc.cues, s.cueId, desired, duration);
-        setSession({ ...s, moved: s.moved || Math.abs(desired - (doc.cues.find((c) => c.id === s.cueId)?.startMs ?? desired)) > 0, desiredStart: desired, bundle });
+        // 拖动规划只在同轨子集上进行（轨内不重叠；跨轨交叠允许，互不影响）
+        const sameTrack = doc.cues.filter((c) => c.trackId === cue.trackId);
+        const bundle = planDragBundle(sameTrack, s.cueId, desired, duration);
+        setSession({ ...s, moved: s.moved || Math.abs(desired - cue.startMs) > 0, desiredStart: desired, bundle });
         return;
       }
 
@@ -99,7 +107,7 @@ export function Timeline({
         const cue = doc.cues.find((c) => c.id === s.cueId);
         if (!cue) return;
         const patch = s.edge === 'start' ? { startMs: ms } : { endMs: ms };
-        // 本地预校验（不提交）
+        // 本地预校验（不提交）：只与同轨句比较重叠
         const candidate: Cue = { ...cue, ...patch };
         let error: string | undefined;
         if (!Number.isInteger(patch.startMs ?? patch.endMs ?? ms)) error = '必须是整数毫秒';
@@ -107,8 +115,10 @@ export function Timeline({
         else if (candidate.endMs <= candidate.startMs) error = '出点必须大于入点';
         else if (duration > 0 && candidate.endMs > duration) error = `超出媒体末端 ${duration}ms`;
         else {
-          const overlap = doc.cues.some((o) => o.id !== cue.id && candidate.startMs < o.endMs && o.startMs < candidate.endMs);
-          if (overlap) error = '与其他字幕重叠';
+          const overlap = doc.cues.some(
+            (o) => o.id !== cue.id && o.trackId === cue.trackId && candidate.startMs < o.endMs && o.startMs < candidate.endMs,
+          );
+          if (overlap) error = '与同轨其他字幕重叠';
         }
         setSession({ ...s, candidate: ms, valid: !error, error });
       }
@@ -198,6 +208,8 @@ export function Timeline({
   const ticks: number[] = [];
   if (duration > 0) for (let ms = 0; ms <= duration; ms += TICK_STEP) ticks.push(ms);
 
+  const trackHeight = Math.max(1, doc.tracks.length) * LANE_HEIGHT;
+
   return (
     <div className="timeline" data-testid="timeline">
       <div className="ruler" aria-hidden="true">
@@ -212,6 +224,7 @@ export function Timeline({
         className="track"
         ref={trackRef}
         data-testid="track"
+        style={{ height: trackHeight }}
         onPointerDown={handleTrackPointerDown}
         role="slider"
         aria-label="时间轴（点击或拖动跳转）"
@@ -219,10 +232,26 @@ export function Timeline({
         aria-valuemax={duration}
         aria-valuenow={timeMs}
       >
+        {/* 泳道背景与轨名 */}
+        {doc.tracks.map((track, i) => (
+          <div
+            key={track.id}
+            className="track-lane"
+            data-testid="track-lane"
+            data-track-id={track.id}
+            style={{ top: i * LANE_HEIGHT, height: LANE_HEIGHT, borderColor: track.color }}
+          >
+            <span className="lane-label" style={{ color: track.color }}>
+              {track.name}
+            </span>
+          </div>
+        ))}
+
         {/* 已确认字幕块 */}
         {doc.cues.map((cue) => {
           const isSelected = cue.id === selectedId;
-          const isActive = cue.id === visibleId;
+          const isActive = visibleIds.has(cue.id);
+          const lane = laneOf(cue);
           let left = xOf(cue.startMs);
           let width = Math.max(4, xOf(cue.endMs) - xOf(cue.startMs));
           let edgeInvalid = false;
@@ -237,6 +266,7 @@ export function Timeline({
             }
           }
           const dimmed = session?.kind === 'move' && session.cueId === cue.id;
+          const trackColor = doc.tracks.find((t) => t.id === cue.trackId)?.color ?? '#4f8cff';
           return (
             <div
               key={cue.id}
@@ -247,9 +277,10 @@ export function Timeline({
                 edgeInvalid ? 'invalid' : '',
                 dimmed ? 'dragging-source' : '',
               ].join(' ')}
-              style={{ left, width }}
+              style={{ left, width, top: lane * LANE_HEIGHT + 4, height: LANE_HEIGHT - 8, borderColor: trackColor }}
               data-testid="cue-block"
               data-cue-id={cue.id}
+              data-track-id={cue.trackId}
               data-start-ms={cue.startMs}
               data-end-ms={cue.endMs}
               onPointerDown={(e) => handleBlockPointerDown(e, cue)}
@@ -279,11 +310,13 @@ export function Timeline({
         {ghostPlan &&
           ghostPlan.changes.map((ch) => {
             const g = ghostById.get(ch.cueId)!;
+            const ghostCue = ghostPlan.resultCues.find((c) => c.id === ch.cueId);
+            const lane = ghostCue ? laneOf(ghostCue) : 0;
             return (
               <div
                 key={`ghost-${ch.cueId}`}
                 className="cue-block ghost"
-                style={{ left: xOf(g.start), width: Math.max(4, xOf(g.end) - xOf(g.start)) }}
+                style={{ left: xOf(g.start), width: Math.max(4, xOf(g.end) - xOf(g.start)), top: lane * LANE_HEIGHT + 4, height: LANE_HEIGHT - 8 }}
                 data-testid="ghost-block"
                 data-cue-id={ch.cueId}
               >
@@ -296,7 +329,7 @@ export function Timeline({
           })}
 
         {/* 播放头 */}
-        <div className="playhead" style={{ left: playheadX }} data-testid="playhead">
+        <div className="playhead" style={{ left: playheadX, top: -5, height: trackHeight + 10 }} data-testid="playhead">
           <div className="playhead-handle" />
         </div>
 
@@ -305,7 +338,7 @@ export function Timeline({
 
       {session?.kind === 'move' && (
         <div className="drag-hint" data-testid="drag-hint">
-          指针目标 {session.desiredStart}ms · 松开后查看完整预演并确认（整句仅向后移动，时长不变）
+          指针目标 {session.desiredStart}ms · 松开后查看完整预演并确认（整句仅向后移动，时长不变；仅与同轨句冲突检测）
         </div>
       )}
       {session?.kind === 'edge' && (
